@@ -666,7 +666,6 @@ COBOL の PARM 実行時オプションも反映した。個別の判定件数�
 - ZN116A は `PIC U(n)`、`PIC U BYTE-LENGTH`、`U` / `UX` リテラル、
   `VALUE` / `INITIALIZE`、文字境界を保つ転記、UTF-8 の照合と `NATIONAL-OF` /
   `DISPLAY-OF` を確認した。固定長 UTF-8 項目の部分参照は未対応である。
-  Java ソース出力では UTF-8 項目と対象リテラルの処理に既存のラッパー経路を使う。
 - PM123A は `GRAPHIC`、`CHARGRAPHIC`、`MPSTR`、SO/SI を保つ切り詰めと、
   SBCS へ変換できない図形文字で `CONVERSION` が発生することを確認した。
 - HI132A は短・長・拡張形式の DFP のデータグループを、指数・係数・符号から判定することを確認した。

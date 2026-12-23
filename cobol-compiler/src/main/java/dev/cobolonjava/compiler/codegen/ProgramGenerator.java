@@ -63,9 +63,11 @@ import dev.cobolonjava.runtime.verb.InspectScan;
 import dev.cobolonjava.runtime.verb.Region;
 import dev.cobolonjava.runtime.verb.StringVerb;
 import dev.cobolonjava.runtime.verb.UnstringVerb;
+import dev.cobolonjava.source.SourceNotes;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -303,8 +305,11 @@ public final class ProgramGenerator {
      * @param className   生成したクラスの名前
      * @param classFile   クラスファイルの中身
      * @param diagnostics 見つかった誤り。空なら成功
+     * @param sourceNotes Java へ戻すときに添える原文。クラスの出力では {@code null}
      */
-    public record Result(String className, byte[] classFile, List<Diagnostic> diagnostics) {
+    public record Result(String className, byte[] classFile, List<Diagnostic> diagnostics,
+                         SourceNotes sourceNotes) {
+
 
         public boolean succeeded() {
             return !Diagnostic.blocking(diagnostics);
@@ -350,17 +355,21 @@ public final class ProgramGenerator {
                                   ProgramSignature signature,
                                   ProcedureManifest manifest) {
         return generate(programName, sourceName, procedure, image, layout, options, specialNames,
-                globals, signature, manifest, false);
+                globals, signature, manifest, null);
     }
 
-    /** Java ソース用の中間クラスでは、段落とデータの名前をバイトコードに残す。 */
+    /**
+     * Java ソース用の中間クラスでは、名前と文の印をバイトコードに残す (設計 92)。
+     *
+     * @param sources 翻訳した原文。{@code null} ならふつうのクラスを作る
+     */
     public static Result generate(String programName, String sourceName,
                                   ProcedureBuilder.Result procedure, InitialImage.Result image,
                                   DataLayout layout, CompilerOptions options,
                                   SpecialNames specialNames,
                                   List<ProcedureBuilder.GlobalDeclarative> globals,
                                   ProgramSignature signature, ProcedureManifest manifest,
-                                  boolean forJavaSource) {
+                                  CobolJavaNames.Sources sources) {
         ProgramGenerator generator = new ProgramGenerator(programName, classNameOf(programName),
                 sourceName, dev.cobolonjava.compiler.semantic.CompileCodePage.current(), options,
                 specialNames);
@@ -368,8 +377,8 @@ public final class ProgramGenerator {
         generator.inheritedDeclaratives = List.copyOf(globals);
         generator.programSignature = signature;
         generator.procedureManifest = manifest;
-        if (forJavaSource) {
-            generator.javaNames = new CobolJavaNames(procedure.paragraphs());
+        if (sources != null) {
+            generator.javaNames = new CobolJavaNames(procedure.paragraphs(), layout, sources);
         }
         return generator.emit(procedure, image);
     }
@@ -427,16 +436,20 @@ public final class ProgramGenerator {
                 linkageInitialImages.put(record.item(), record.bytes());
             }
         }
-        emitStorageMap();
-        emitExternalRegions();
+        if (javaNames == null) {
+            emitStorageMap();
+            emitExternalRegions();
+        }
         List<List<Runnable>> paragraphs = planParagraphs(procedure);
         if (!diagnostics.isEmpty()) {
-            return new Result(className, null, List.copyOf(diagnostics));
+            return new Result(className, null, List.copyOf(diagnostics), null);
         }
         // 飛び先の表があるかどうかは、段落を読んでからでないと決まらない
         emitConstructor(writer, internal);
-        emitProgramName();
-        emitEmbeddedMetadata();
+        if (javaNames == null) {
+            emitProgramName();
+            emitEmbeddedMetadata();
+        }
         declareAlterTables();
         emitRun(firstNormal, paragraphs.size());
         emitRunEntry(procedure.entries(), paragraphs.size());
@@ -450,9 +463,8 @@ public final class ProgramGenerator {
             initial.visitEnd();
         }
         emitMain();
-        if (!paragraphs.isEmpty()) {
-            emitDispatch(paragraphs.size());
-            emitPerformMethod(paragraphs.size());
+        if (javaNames == null) {
+            emitControl(paragraphs.size());
         }
         for (int i = 0; i < paragraphs.size(); i++) {
             emitParagraph(i, paragraphs.get(i));
@@ -460,9 +472,26 @@ public final class ProgramGenerator {
         for (int i = 0; i < sharedBodies.size(); i++) {
             emitShared(i);
         }
+        if (javaNames != null) {
+            // 読む人は手続きを先に見たい。逆コンパイラはメソッドをクラスファイルの順に出す
+            emitControl(paragraphs.size());
+            emitProgramName();
+            emitEmbeddedMetadata();
+            emitStorageMap();
+            emitExternalRegions();
+        }
         emitStaticInitializer();
         writer.visitEnd();
-        return new Result(className, writer.toByteArray(), List.of());
+        return new Result(className, writer.toByteArray(), List.of(),
+                javaNames == null ? null : javaNames.notes());
+    }
+
+    private void emitControl(int paragraphCount) {
+        if (paragraphCount > 0) {
+            emitPerformSectionMethod();
+            emitDispatch(paragraphCount);
+            emitPerformMethod(paragraphCount);
+        }
     }
 
     private void emitConstructor(ClassWriter writer, String internal) {
@@ -724,6 +753,11 @@ public final class ProgramGenerator {
         alterableTransfers = new ArrayList<>();
         for (ProcedureBuilder.Paragraph paragraph : procedure.paragraphs()) {
             nextLocal = FIRST_FREE_LOCAL;
+            locals = new ArrayList<>();
+            paragraphLocals.add(locals);
+            if (javaNames != null) {
+                javaNames.enterParagraph(paragraph.origin());
+            }
             currentParagraphName = paragraph.name();
             // デバッグの節を動かす文は、書かれた文と<b>別に持つ</b> (要件 FR-193)。
             // 一緒にすると ALTER で書き換えられる段落かどうかの判定が狂うし、
@@ -735,10 +769,19 @@ public final class ProgramGenerator {
             // 行番号と理由をここで控えておく (要件 FR-193)
             List<Runnable> transfer = new ArrayList<>();
             if (paragraph.alterableGoTo() != null) {
+                if (javaNames != null) {
+                    planLine(paragraph.alterableGoTo().origin(), transfer);
+                }
                 planDebugLine(paragraph.alterableGoTo().origin(), "", transfer);
             }
             alterableTransfers.add(transfer);
             planned.add(planStatements(paragraph.statements()));
+        }
+        if (javaNames != null && !altersGoTo
+                && Arrays.stream(alterInitial).noneMatch(target -> target == ALTER_UNSET)) {
+            // GO TO だけの段落はどれも表を引くが、ALTER の無いプログラムなら行き先は変わらない。
+            // Java では飛び先の名前をそのまま返す
+            hasAlterable = false;
         }
         return planned;
     }
@@ -754,6 +797,19 @@ public final class ProgramGenerator {
      * 1 文字ごとに出自を持っているので、写した先ではなく<b>書いてある場所</b>になる。
      */
     private void planLine(Origin origin, List<Runnable> body) {
+        if (javaNames != null) {
+            int mark = javaNames.mark(origin);
+            if (mark >= 0) {
+                body.add(() -> {
+                    push(mark);
+                    run.visitMethodInsn(Opcodes.INVOKESTATIC,
+                            internal.substring(0, internal.lastIndexOf('/') + 1)
+                                    + SourceNotes.MARKER_CLASS,
+                            SourceNotes.MARKER_METHOD, "(I)V", false);
+                });
+            }
+            return;
+        }
         if (origin == null || origin.line() <= 0 || sourceName == null
                 || !sourceName.equals(origin.fileName())) {
             return;
@@ -764,6 +820,45 @@ public final class ProgramGenerator {
             run.visitLabel(here);
             run.visitLineNumber(line, here);
         });
+    }
+
+    private static final String PERFORM_SECTION_DESCRIPTOR =
+            "(Ljava/lang/String;IILjava/lang/String;Ljava/lang/String;IL" + STORAGE + ";" + CONTEXT
+                    + "[" + Type.getDescriptor(DataView.class) + ")V";
+
+    /** {@code performSection} を呼んだか。呼ばないプログラムには出さない。 */
+    private boolean performsSection;
+
+    /** Java へ戻すときに名前を付ける局所変数。 */
+    private record Local(int slot, String name, String descriptor) {
+    }
+
+    private List<Local> locals = new ArrayList<>();
+    private final List<List<Local>> paragraphLocals = new ArrayList<>();
+    private final List<List<Local>> sharedLocals = new ArrayList<>();
+
+    private int local(String name, String descriptor) {
+        locals.add(new Local(nextLocal, name, descriptor));
+        return nextLocal++;
+    }
+
+    /** 局所変数の番号はメソッドの中で使い回さない。名前の有効範囲はメソッドの全体でよい。 */
+    private void nameLocals(List<Local> named, Label start) {
+        nameLocals(run, named, start);
+    }
+
+    private void nameLocals(MethodVisitor method, List<Local> named, Label start) {
+        if (javaNames == null) {
+            return;
+        }
+        Label end = new Label();
+        method.visitLabel(end);
+        Map<String, Integer> used = new HashMap<>();
+        for (Local local : named) {
+            int number = used.merge(local.name(), 1, Integer::sum);
+            method.visitLocalVariable(number == 1 ? local.name() : local.name() + number,
+                    local.descriptor(), null, start, end, local.slot());
+        }
     }
 
     /** 別のメソッドに出す並び。名前から、メソッドの番号と中身を引く。 */
@@ -778,9 +873,13 @@ public final class ProgramGenerator {
             sharedBodies.add(List.of());
             // 局所変数の番号はメソッドごとに振る
             int enclosing = nextLocal;
+            List<Local> enclosingLocals = locals;
             nextLocal = FIRST_FREE_LOCAL;
+            locals = new ArrayList<>();
+            sharedLocals.add(locals);
             sharedBodies.set(index, planStatements(statement.statements()));
             nextLocal = enclosing;
+            locals = enclosingLocals;
         }
         body.add(() -> {
             run.visitVarInsn(Opcodes.ALOAD, 0);
@@ -796,8 +895,11 @@ public final class ProgramGenerator {
         run = writer.visitMethod(Opcodes.ACC_PRIVATE, "shared$" + index, SHARED_DESCRIPTOR, null, null);
         nameParameters(run, "storage", "context", "arguments");
         run.visitCode();
+        Label start = new Label();
+        run.visitLabel(start);
         sharedBodies.get(index).forEach(Runnable::run);
         run.visitInsn(Opcodes.RETURN);
+        nameLocals(sharedLocals.get(index), start);
         run.visitMaxs(0, 0);
         run.visitEnd();
     }
@@ -806,181 +908,189 @@ public final class ProgramGenerator {
         List<Runnable> body = new ArrayList<>();
         for (Statement statement : statements) {
             planLine(statement.origin(), body);
-            if (statement instanceof Statement.Sequence sequence) {
-                // 意味解析で展開された文の並び。そのまま並べて出す
-                body.addAll(planStatements(sequence.statements()));
-            } else if (statement instanceof Statement.Shared shared) {
-                planShared(shared, body);
-            } else if (statement instanceof Statement.Sentence sentence) {
-                planSentence(sentence, body);
-            } else if (statement instanceof Statement.NextSentence) {
-                planNextSentence(statement.origin(), body);
-            } else if (statement instanceof Statement.Move move) {
-                planMove(move, body);
-            } else if (statement instanceof Statement.Arithmetic arithmetic) {
-                planArithmetic(arithmetic, body);
-            } else if (statement instanceof Statement.ArithmeticGroup group) {
-                planArithmeticGroup(group, body);
-            } else if (statement instanceof Statement.DivideRemainder divide) {
-                planDivideRemainder(divide, body);
-            } else if (statement instanceof Statement.Compute compute) {
-                planCompute(compute, body);
-            } else if (statement instanceof Statement.If branch) {
-                planIf(branch, body);
-            } else if (statement instanceof Statement.Perform perform) {
-                planPerform(perform, body);
-            } else if (statement instanceof Statement.Display display) {
-                planDisplay(display, body);
-            } else if (statement instanceof Statement.StringStatement text) {
-                planString(text, body);
-            } else if (statement instanceof Statement.Unstring unstring) {
-                planUnstring(unstring, body);
-            } else if (statement instanceof Statement.Inspect inspect) {
-                planInspect(inspect, body);
-            } else if (statement instanceof Statement.Stop stop) {
-                // STOP RUN は実行そのものを終え、GOBACK は呼んだ側へ戻る
-                String name = stop.wholeRun() ? "stopRun" : "programReturn";
-                body.add(() -> run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, name, "()V", false));
-            } else if (statement instanceof Statement.ExitProgram) {
-                // 呼ばれていれば戻り、主プログラムなら何もしない。決めるのは実行時である
-                body.add(() -> {
-                    run.visitVarInsn(Opcodes.ALOAD, 2);
-                    run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "exitProgram",
-                            "(" + CONTEXT + ")V", false);
-                });
-            } else if (statement instanceof Statement.Search search) {
-                planSearch(search, body);
-            } else if (statement instanceof Statement.SearchAll searchAll) {
-                planSearchAll(searchAll, body);
-            } else if (statement instanceof Statement.Accept accept) {
-                planAccept(accept, body);
-            } else if (statement instanceof Statement.Initialize initialize) {
-                planInitialize(initialize, body);
-            } else if (statement instanceof Statement.Call call) {
-                planCall(call, body);
-            } else if (statement instanceof Statement.Cancel cancel) {
-                planCancel(cancel, body);
-            } else if (statement instanceof Statement.Open open) {
-                planOpen(open, body);
-            } else if (statement instanceof Statement.Close close) {
-                planClose(close, body);
-            } else if (statement instanceof Statement.Read read) {
-                planRead(read, body);
-            } else if (statement instanceof Statement.Write write) {
-                planWrite(write, body);
-            } else if (statement instanceof Statement.Rewrite rewrite) {
-                planRewrite(rewrite, body);
-            } else if (statement instanceof Statement.Delete delete) {
-                planDelete(delete, body);
-            } else if (statement instanceof Statement.Start start) {
-                planStart(start, body);
-            } else if (statement instanceof Statement.Sort sort) {
-                planSort(sort, body);
-            } else if (statement instanceof Statement.Release release) {
-                planRelease(release, body);
-            } else if (statement instanceof Statement.Return returned) {
-                planReturn(returned, body);
-            } else if (statement instanceof Statement.GoTo goTo) {
-                planGoTo(goTo, body);
-            } else if (statement instanceof Statement.DebugEntry entry) {
-                planDebugEntry(entry, body);
-            } else if (statement instanceof Statement.GoToDepending depending) {
-                planGoToDepending(depending, body);
-            } else if (statement instanceof Statement.Alter alter) {
-                planAlter(alter, body);
-            } else if (statement instanceof Statement.SetSwitch set) {
-                body.add(() -> {
-                    run.visitVarInsn(Opcodes.ALOAD, 2);
-                    push(set.index());
-                    run.visitInsn(set.on() ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
-                    run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "setSwitch",
-                            "(" + CONTEXT + "IZ)V", false);
-                });
-            } else if (statement instanceof Statement.Exit exit) {
-                planExit(exit, body);
-            } else if (statement instanceof Statement.EntryPoint) {
-                // 流れの中で達した副入口は何もしない
-                continue;
-            } else if (statement instanceof Statement.Continue) {
-                // 何もしない文である
-                continue;
-            } else if (statement instanceof Statement.SetAddress setAddress) {
-                planSetAddress(setAddress, body);
-            } else if (statement instanceof Statement.SetLength setLength) {
-                Runnable field = planDynamicField(setLength.item(), setLength.origin());
-                Runnable value = planSourceDecimal(setLength.value(), setLength.origin());
-                if (field != null && value != null) body.add(() -> {
-                    field.run();
-                    value.run();
-                    push(setLength.item().item().dynamicLimit());
-                    run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, DYNAMIC_FIELD, "resize",
-                            "(" + DECIMAL + "I)V", false);
-                });
-            } else if (statement instanceof Statement.Allocate allocate) {
-                planAllocate(allocate, body);
-            } else if (statement instanceof Statement.Free free) {
-                planFree(free, body);
-            } else if (statement instanceof Statement.SetPointer setPointer) {
-                planSetPointer(setPointer, body);
-            } else if (statement instanceof Statement.StepPointer stepPointer) {
-                planStepPointer(stepPointer, body);
-            } else if (statement instanceof Statement.SetEntry setEntry) {
-                planSetEntry(setEntry, body);
-            } else if (statement instanceof Statement.Cics cics) {
-                planCics(cics, body);
-            } else if (statement instanceof Statement.CicsCondition condition) {
-                planCicsCondition(condition, body);
-            } else if (statement instanceof Statement.CicsExtended extended) {
-                planCicsExtended(extended, body);
-            } else if (statement instanceof Statement.CicsHandleStack handleStack) {
-                planCicsHandleStack(handleStack, body);
-            } else if (statement instanceof Statement.CicsAbendHandler abendHandler) {
-                planCicsAbendHandler(abendHandler, body);
-            } else if (statement instanceof Statement.CicsAssign assign) {
-                planCicsAssign(assign, body);
-            } else if (statement instanceof Statement.CicsDelay delay) {
-                planCicsDelay(delay, body);
-            } else if (statement instanceof Statement.CicsSend send) {
-                planCicsSend(send, body);
-            } else if (statement instanceof Statement.CicsReceiveMap receive) {
-                planCicsReceiveMap(receive, body);
-            } else if (statement instanceof Statement.CicsContainer container) {
-                planCicsContainer(container, body);
-            } else if (statement instanceof Statement.CicsEnqueue enqueue) {
-                planCicsEnqueue(enqueue, body);
-            } else if (statement instanceof Statement.CicsTerminalUctran terminal) {
-                planCicsTerminal(terminal, body);
-            } else if (statement instanceof Statement.CicsFileCommand fileCommand) {
-                planCicsFileCommand(fileCommand, body);
-            } else if (statement instanceof Statement.CicsQueueCommand queueCommand) {
-                planCicsQueueCommand(queueCommand, body);
-            } else if (statement instanceof Statement.CicsIntervalCommand intervalCommand) {
-                planCicsIntervalCommand(intervalCommand, body);
-            } else if (statement instanceof Statement.CicsAsyncCommand asyncCommand) {
-                planCicsAsyncCommand(asyncCommand, body);
-            } else if (statement instanceof Statement.CicsInquireAssociation association) {
-                planCicsInquireAssociation(association, body);
-            } else if (statement instanceof Statement.CicsDeedit deedit) {
-                Runnable field = planWholeView(deedit.field(), deedit.origin());
-                if (field != null) {
-                    body.add(() -> {
-                        run.visitVarInsn(Opcodes.ALOAD, 2);
-                        field.run();
-                        run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "deedit",
-                                "(" + CONTEXT + "L" + DATA_VIEW + ";)V", false);
-                    });
-                }
-            } else if (statement instanceof Statement.Sql sql) {
-                planSql(sql, body);
-            } else if (statement instanceof Statement.CicsAskTime askTime) {
-                planCicsAskTime(askTime, body);
-            } else if (statement instanceof Statement.CicsFormatTime formatTime) {
-                planCicsFormatTime(formatTime, body);
-            } else {
-                report(statement.origin(), "statement is not supported by the generator yet");
-            }
+            planStatement(statement, body);
         }
         return body;
+    }
+
+    private void planStatement(Statement statement, List<Runnable> body) {
+        if (javaNames != null) {
+            javaNames.enter(statement.origin());
+        }
+        if (statement instanceof Statement.Sequence sequence) {
+            // 意味解析で展開された文の並び。そのまま並べて出す
+            body.addAll(planStatements(sequence.statements()));
+        } else if (statement instanceof Statement.Shared shared) {
+            planShared(shared, body);
+        } else if (statement instanceof Statement.Sentence sentence) {
+            planSentence(sentence, body);
+        } else if (statement instanceof Statement.NextSentence) {
+            planNextSentence(statement.origin(), body);
+        } else if (statement instanceof Statement.Move move) {
+            planMove(move, body);
+        } else if (statement instanceof Statement.Arithmetic arithmetic) {
+            planArithmetic(arithmetic, body);
+        } else if (statement instanceof Statement.ArithmeticGroup group) {
+            planArithmeticGroup(group, body);
+        } else if (statement instanceof Statement.DivideRemainder divide) {
+            planDivideRemainder(divide, body);
+        } else if (statement instanceof Statement.Compute compute) {
+            planCompute(compute, body);
+        } else if (statement instanceof Statement.If branch) {
+            planIf(branch, body);
+        } else if (statement instanceof Statement.Perform perform) {
+            planPerform(perform, body);
+        } else if (statement instanceof Statement.Display display) {
+            planDisplay(display, body);
+        } else if (statement instanceof Statement.StringStatement text) {
+            planString(text, body);
+        } else if (statement instanceof Statement.Unstring unstring) {
+            planUnstring(unstring, body);
+        } else if (statement instanceof Statement.Inspect inspect) {
+            planInspect(inspect, body);
+        } else if (statement instanceof Statement.Stop stop) {
+            // STOP RUN は実行そのものを終え、GOBACK は呼んだ側へ戻る
+            String name = stop.wholeRun() ? "stopRun" : "programReturn";
+            body.add(() -> run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, name, "()V", false));
+        } else if (statement instanceof Statement.ExitProgram) {
+            // 呼ばれていれば戻り、主プログラムなら何もしない。決めるのは実行時である
+            body.add(() -> {
+                run.visitVarInsn(Opcodes.ALOAD, 2);
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "exitProgram",
+                        "(" + CONTEXT + ")V", false);
+            });
+        } else if (statement instanceof Statement.Search search) {
+            planSearch(search, body);
+        } else if (statement instanceof Statement.SearchAll searchAll) {
+            planSearchAll(searchAll, body);
+        } else if (statement instanceof Statement.Accept accept) {
+            planAccept(accept, body);
+        } else if (statement instanceof Statement.Initialize initialize) {
+            planInitialize(initialize, body);
+        } else if (statement instanceof Statement.Call call) {
+            planCall(call, body);
+        } else if (statement instanceof Statement.Cancel cancel) {
+            planCancel(cancel, body);
+        } else if (statement instanceof Statement.Open open) {
+            planOpen(open, body);
+        } else if (statement instanceof Statement.Close close) {
+            planClose(close, body);
+        } else if (statement instanceof Statement.Read read) {
+            planRead(read, body);
+        } else if (statement instanceof Statement.Write write) {
+            planWrite(write, body);
+        } else if (statement instanceof Statement.Rewrite rewrite) {
+            planRewrite(rewrite, body);
+        } else if (statement instanceof Statement.Delete delete) {
+            planDelete(delete, body);
+        } else if (statement instanceof Statement.Start start) {
+            planStart(start, body);
+        } else if (statement instanceof Statement.Sort sort) {
+            planSort(sort, body);
+        } else if (statement instanceof Statement.Release release) {
+            planRelease(release, body);
+        } else if (statement instanceof Statement.Return returned) {
+            planReturn(returned, body);
+        } else if (statement instanceof Statement.GoTo goTo) {
+            planGoTo(goTo, body);
+        } else if (statement instanceof Statement.DebugEntry entry) {
+            planDebugEntry(entry, body);
+        } else if (statement instanceof Statement.GoToDepending depending) {
+            planGoToDepending(depending, body);
+        } else if (statement instanceof Statement.Alter alter) {
+            planAlter(alter, body);
+        } else if (statement instanceof Statement.SetSwitch set) {
+            body.add(() -> {
+                run.visitVarInsn(Opcodes.ALOAD, 2);
+                push(set.index());
+                run.visitInsn(set.on() ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "setSwitch",
+                        "(" + CONTEXT + "IZ)V", false);
+            });
+        } else if (statement instanceof Statement.Exit exit) {
+            planExit(exit, body);
+        } else if (statement instanceof Statement.EntryPoint) {
+            // 流れの中で達した副入口は何もしない
+        } else if (statement instanceof Statement.Continue) {
+            // 何もしない文である
+        } else if (statement instanceof Statement.SetAddress setAddress) {
+            planSetAddress(setAddress, body);
+        } else if (statement instanceof Statement.SetLength setLength) {
+            Runnable field = planDynamicField(setLength.item(), setLength.origin());
+            Runnable value = planSourceDecimal(setLength.value(), setLength.origin());
+            if (field != null && value != null) body.add(() -> {
+                field.run();
+                value.run();
+                push(setLength.item().item().dynamicLimit());
+                run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, DYNAMIC_FIELD, "resize",
+                        "(" + DECIMAL + "I)V", false);
+            });
+        } else if (statement instanceof Statement.Allocate allocate) {
+            planAllocate(allocate, body);
+        } else if (statement instanceof Statement.Free free) {
+            planFree(free, body);
+        } else if (statement instanceof Statement.SetPointer setPointer) {
+            planSetPointer(setPointer, body);
+        } else if (statement instanceof Statement.StepPointer stepPointer) {
+            planStepPointer(stepPointer, body);
+        } else if (statement instanceof Statement.SetEntry setEntry) {
+            planSetEntry(setEntry, body);
+        } else if (statement instanceof Statement.Cics cics) {
+            planCics(cics, body);
+        } else if (statement instanceof Statement.CicsCondition condition) {
+            planCicsCondition(condition, body);
+        } else if (statement instanceof Statement.CicsExtended extended) {
+            planCicsExtended(extended, body);
+        } else if (statement instanceof Statement.CicsHandleStack handleStack) {
+            planCicsHandleStack(handleStack, body);
+        } else if (statement instanceof Statement.CicsAbendHandler abendHandler) {
+            planCicsAbendHandler(abendHandler, body);
+        } else if (statement instanceof Statement.CicsAssign assign) {
+            planCicsAssign(assign, body);
+        } else if (statement instanceof Statement.CicsDelay delay) {
+            planCicsDelay(delay, body);
+        } else if (statement instanceof Statement.CicsSend send) {
+            planCicsSend(send, body);
+        } else if (statement instanceof Statement.CicsReceiveMap receive) {
+            planCicsReceiveMap(receive, body);
+        } else if (statement instanceof Statement.CicsContainer container) {
+            planCicsContainer(container, body);
+        } else if (statement instanceof Statement.CicsEnqueue enqueue) {
+            planCicsEnqueue(enqueue, body);
+        } else if (statement instanceof Statement.CicsTerminalUctran terminal) {
+            planCicsTerminal(terminal, body);
+        } else if (statement instanceof Statement.CicsFileCommand fileCommand) {
+            planCicsFileCommand(fileCommand, body);
+        } else if (statement instanceof Statement.CicsQueueCommand queueCommand) {
+            planCicsQueueCommand(queueCommand, body);
+        } else if (statement instanceof Statement.CicsIntervalCommand intervalCommand) {
+            planCicsIntervalCommand(intervalCommand, body);
+        } else if (statement instanceof Statement.CicsAsyncCommand asyncCommand) {
+            planCicsAsyncCommand(asyncCommand, body);
+        } else if (statement instanceof Statement.CicsInquireAssociation association) {
+            planCicsInquireAssociation(association, body);
+        } else if (statement instanceof Statement.CicsDeedit deedit) {
+            Runnable field = planWholeView(deedit.field(), deedit.origin());
+            if (field != null) {
+                body.add(() -> {
+                    run.visitVarInsn(Opcodes.ALOAD, 2);
+                    field.run();
+                    run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "deedit",
+                            "(" + CONTEXT + "L" + DATA_VIEW + ";)V", false);
+                });
+            }
+        } else if (statement instanceof Statement.Sql sql) {
+            planSql(sql, body);
+        } else if (statement instanceof Statement.CicsAskTime askTime) {
+            planCicsAskTime(askTime, body);
+        } else if (statement instanceof Statement.CicsFormatTime formatTime) {
+            planCicsFormatTime(formatTime, body);
+        } else {
+            report(statement.origin(), "statement is not supported by the generator yet");
+        }
+        if (javaNames != null) {
+            javaNames.leave();
+        }
     }
 
     private void planCics(Statement.Cics statement, List<Runnable> body) {
@@ -1092,7 +1202,7 @@ public final class ProgramGenerator {
         }
         return () -> {
             address.run();
-            push(length.getAsInt());
+            pushItemLength(reference.item(), length.getAsInt());
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "read",
                     "(L" + STORAGE + ";II)[B", false);
         };
@@ -1662,7 +1772,7 @@ public final class ProgramGenerator {
         }
         return () -> {
             address.run();
-            push(length.getAsInt());
+            pushItemLength(reference.item(), length.getAsInt());
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "read", "(L" + STORAGE + ";II)[B", false);
         };
     }
@@ -1837,7 +1947,7 @@ public final class ProgramGenerator {
         }
         return () -> {
             address.run();
-            push(length.getAsInt());
+            pushItemLength(reference.item(), length.getAsInt());
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "byReference",
                     "(L" + STORAGE + ";II)L" + DATA_VIEW + ";", false);
         };
@@ -2051,7 +2161,7 @@ public final class ProgramGenerator {
         String picture = displayPicture(item, trunc);
         String key = "S:" + picture;
         return constants.computeIfAbsent(key, k -> {
-            String name = "S" + constants.size();
+            String name = constantName("S", "SHOWN", picture);
             return new Constant(name, NUMERIC_ITEM, () -> {
                 clinit.visitLdcInsn(picture);
                 clinit.visitFieldInsn(Opcodes.GETSTATIC, Type.getInternalName(Usage.class),
@@ -2094,7 +2204,7 @@ public final class ProgramGenerator {
             }
         }
 
-        int result = nextLocal++;
+        int result = local("stringResult", Type.getDescriptor(StringVerb.Result.class));
         Runnable storePointer = planStoreResultInt(statement.pointer(), result,
                 Type.getInternalName(StringVerb.Result.class), "pointer", false,
                 statement.origin());
@@ -2106,7 +2216,7 @@ public final class ProgramGenerator {
 
         body.add(() -> {
             offset.run();
-            push(length.getAsInt());
+            pushItemLength(statement.target().item(), length.getAsInt());
             pointer.run();
             emitArray(sources, Type.getInternalName(StringVerb.Source.class));
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "string",
@@ -2180,14 +2290,14 @@ public final class ProgramGenerator {
             }
             int size = fieldLength.getAsInt();
             fields.add(() -> {
-                push(size);
+                pushItemLength(target.field().item(), size);
                 run.visitMethodInsn(Opcodes.INVOKESTATIC,
                         Type.getInternalName(UnstringVerb.Field.class), "of",
                         "(I)" + Type.getDescriptor(UnstringVerb.Field.class), false);
             });
         }
 
-        int result = nextLocal++;
+        int result = local("unstringResult", Type.getDescriptor(UnstringVerb.Result.class));
         List<Runnable> stores = new ArrayList<>();
         for (int i = 0; i < statement.targets().size(); i++) {
             Runnable store = planUnstringTarget(statement.targets().get(i), i, result,
@@ -2506,9 +2616,9 @@ public final class ProgramGenerator {
         List<Runnable> atEnd = planStatements(statement.atEnd());
         List<Runnable> matched = planStatements(statement.whenStatements());
 
-        int low = nextLocal++;
-        int high = nextLocal++;
-        int compared = nextLocal++;
+        int low = local("low", "I");
+        int high = local("high", "I");
+        int compared = local("compared", "I");
         body.add(() -> {
             Label top = new Label();
             Label lower = new Label();
@@ -2632,7 +2742,7 @@ public final class ProgramGenerator {
                 : () -> {
                     run.visitVarInsn(Opcodes.ALOAD, 2);
                     // 受取項目が 1 レコードに収まらなければ、収まるまで読む (要件 FR-090)
-                    push(length.getAsInt());
+                    pushItemLength(statement.target().item(), length.getAsInt());
                     run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "acceptLine",
                             "(" + Type.getDescriptor(ProgramContext.class) + "I)[B", false);
                 };
@@ -2642,7 +2752,7 @@ public final class ProgramGenerator {
             body.add(() -> {
                 source.run();
                 address.run();
-                push(length.getAsInt());
+                pushItemLength(statement.target().item(), length.getAsInt());
                 run.visitInsn(justified ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
                 loadCodePage();
                 run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "moveAlphanumeric",
@@ -2728,7 +2838,7 @@ public final class ProgramGenerator {
     private void planOpen(Statement.Open statement, List<Runnable> body) {
         for (Statement.Open.Opened opened : statement.files()) {
             FileDescription file = opened.file();
-            int slot = nextLocal++;
+            int slot = local("ioStatus", "[B");
             Runnable status = planFileStatus(file, statement.origin(), slot, false, false,
                     opened.mode());
             if (status == null) {
@@ -2805,7 +2915,7 @@ public final class ProgramGenerator {
     private void planClose(Statement.Close statement, List<Runnable> body) {
         for (Statement.Close.Closed closed : statement.files()) {
             FileDescription file = closed.file();
-            int slot = nextLocal++;
+            int slot = local("ioStatus", "[B");
             Runnable status = planFileStatus(file, statement.origin(), slot, false, false);
             if (status == null) {
                 return;
@@ -2843,7 +2953,7 @@ public final class ProgramGenerator {
      */
     private void planRead(Statement.Read statement, List<Runnable> body) {
         FileDescription file = statement.file();
-        int slot = nextLocal++;
+        int slot = local("ioStatus", "[B");
         Runnable status = planFileStatus(file, statement.origin(), slot,
                 !statement.atEnd().isEmpty(), statement.keyCheck() != null);
         Runnable area = planAddress(areaOf(file, statement.origin()), statement.origin());
@@ -3120,7 +3230,7 @@ public final class ProgramGenerator {
                                   Statement.KeyCheck keyCheck, String verb,
                                   Statement.Advancing advancing, List<Statement> debug,
                                   Origin origin, List<Runnable> body) {
-        int slot = nextLocal++;
+        int slot = local("ioStatus", "[B");
         Runnable status = planFileStatus(file, origin, slot, false, keyCheck != null);
         Runnable area = planAddress(new DataReference(record, List.of(), null, origin), origin);
         Runnable length = planWrittenLength(file, record, origin);
@@ -3276,7 +3386,7 @@ public final class ProgramGenerator {
      */
     private void planDelete(Statement.Delete statement, List<Runnable> body) {
         FileDescription file = statement.file();
-        int slot = nextLocal++;
+        int slot = local("ioStatus", "[B");
         Runnable status = planFileStatus(file, statement.origin(), slot, false,
                 statement.keyCheck() != null);
         if (status == null) {
@@ -3316,7 +3426,7 @@ public final class ProgramGenerator {
      */
     private void planStart(Statement.Start statement, List<Runnable> body) {
         FileDescription file = statement.file();
-        int slot = nextLocal++;
+        int slot = local("ioStatus", "[B");
         Runnable status = planFileStatus(file, statement.origin(), slot, false,
                 statement.keyCheck() != null);
         boolean indexed = file.organization() == Organization.INDEXED;
@@ -3390,8 +3500,8 @@ public final class ProgramGenerator {
     private void emitLengthBounds(FileDescription file, DataItem record) {
         FileDescription.Varying varying = file.varying();
         if (varying == null) {
-            push(record.totalLength());
-            push(record.totalLength());
+            pushItemLength(record, record.totalLength());
+            pushItemLength(record, record.totalLength());
             return;
         }
         push(Math.max(1, varying.minimum()));
@@ -3409,7 +3519,7 @@ public final class ProgramGenerator {
         if (varying == null) {
             // 固定長。書いたレコード記述の長さがそのままレコード長である
             int length = record.totalLength();
-            return () -> push(length);
+            return () -> pushItemLength(record, length);
         }
         if (varying.depending() == null) {
             // RECORD IS VARYING に DEPENDING ON を書かなければ、レコード長は
@@ -3753,7 +3863,7 @@ public final class ProgramGenerator {
             run.visitVarInsn(Opcodes.ALOAD, 2);
             run.visitLdcInsn(name);
             area.run();
-            push(length);
+            pushItemLength(statement.record(), length);
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "release",
                     "(" + CONTEXT + "Ljava/lang/String;L" + STORAGE + ";II)V", false);
         });
@@ -4085,7 +4195,7 @@ public final class ProgramGenerator {
         // RETURNING つきの CALL は RETURN-CODE を変えない (Enterprise COBOL 言語解説書の
         // CALL 文: RETURNING を書くと RETURN-CODE 特殊レジスタは設定されない)。
         // RETURN-CODE は実行の全体で 1 つなので、呼ぶ前の値を取っておいて戻す
-        int saved = statement.returning() ? nextLocal++ : -1;
+        int saved = statement.returning() ? local("returnCode", "I") : -1;
         String contextName = Type.getInternalName(ProgramContext.class);
 
         Runnable invoke = () -> {
@@ -4123,7 +4233,7 @@ public final class ProgramGenerator {
      * 別の外側program宛てならOpsが同じsignalを投げ直す。
      */
     private Runnable planCallTransfer(Runnable invoke) {
-        int transfer = nextLocal++;
+        int transfer = local("transfer", "L" + PROGRAM_TARGET_TRANSFER + ";");
         return () -> {
             Label start = new Label();
             Label called = new Label();
@@ -4152,7 +4262,7 @@ public final class ProgramGenerator {
      * {@code ProgramNotFoundException} を旗へ読み替える。{@code COMPUTE} の 0 除算と同じ形である。
      */
     private void planCheckedCall(Statement.Call statement, Runnable invoke, List<Runnable> body) {
-        int flag = nextLocal++;
+        int flag = local("exception", "Z");
         List<Runnable> onException = planStatements(statement.exception().onOverflow());
         List<Runnable> otherwise = planStatements(statement.exception().otherwise());
 
@@ -4212,7 +4322,7 @@ public final class ProgramGenerator {
         }
         return () -> {
             address.run();
-            push(length.getAsInt());
+            pushItemLength(reference.item(), length.getAsInt());
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "read",
                     "(L" + STORAGE + ";II)[B", false);
         };
@@ -4289,7 +4399,7 @@ public final class ProgramGenerator {
             return;
         }
         List<Runnable> counters = new ArrayList<>();
-        int array = nextLocal++;
+        int array = local("tallies", "[I");
         for (int i = 0; i < tallying.size(); i++) {
             Runnable add = planTallyAdd(tallying.get(i), i, array, statement.origin());
             if (add == null) {
@@ -4383,7 +4493,7 @@ public final class ProgramGenerator {
         }
 
         List<Runnable> counters = new ArrayList<>();
-        int array = tallying.isEmpty() ? -1 : nextLocal++;
+        int array = tallying.isEmpty() ? -1 : local("tallies", "[I");
         for (int i = 0; i < tallying.size(); i++) {
             Runnable add = planTallyAdd(tallying.get(i), i, array, statement.origin());
             if (add == null) {
@@ -4603,13 +4713,36 @@ public final class ProgramGenerator {
             Label otherwise = new Label();
             Label end = new Label();
             // 条件が成り立てば下へ抜け、成り立たなければ ELSE へ飛ぶ
-            emitCondition(statement.condition(), otherwise, false);
+            if (javaNames != null && (statement.condition() instanceof Condition.And
+                    || statement.condition() instanceof Condition.Or)) {
+                emitWholeCondition(statement.condition(), otherwise);
+            } else {
+                emitCondition(statement.condition(), otherwise, false);
+            }
             onTrue.forEach(Runnable::run);
             run.visitJumpInsn(Opcodes.GOTO, end);
             run.visitLabel(otherwise);
             onFalse.forEach(Runnable::run);
             run.visitLabel(end);
         });
+    }
+
+    /**
+     * 複合条件を 1 つの真偽値にまとめてから分岐する。
+     *
+     * <p>短絡のまま飛ばすと、逆コンパイラは条件を否定して {@code IF} と {@code ELSE} の順を
+     * 入れ替えることがある。書かれた順を保つほうが、原文と見比べやすい。
+     */
+    private void emitWholeCondition(Condition condition, Label otherwise) {
+        Label no = new Label();
+        Label decided = new Label();
+        emitCondition(condition, no, false);
+        run.visitInsn(Opcodes.ICONST_1);
+        run.visitJumpInsn(Opcodes.GOTO, decided);
+        run.visitLabel(no);
+        run.visitInsn(Opcodes.ICONST_0);
+        run.visitLabel(decided);
+        run.visitJumpInsn(Opcodes.IFEQ, otherwise);
     }
 
     /**
@@ -4709,8 +4842,15 @@ public final class ProgramGenerator {
                     }
                 }
                 int code = -(last + 2);
+                String after = javaNames == null || last < 0 ? null
+                        : "AFTER_" + javaNames.paragraph(last);
                 body.add(() -> {
-                    push(code);
+                    if (after == null) {
+                        push(code);
+                    } else {
+                        // 符号の反転と 2 のずらしは、書かれたとおりに読んでも意味が分からない
+                        pushNamedInt(after, code);
+                    }
                     run.visitInsn(Opcodes.IRETURN);
                 });
             }
@@ -4733,9 +4873,14 @@ public final class ProgramGenerator {
             return null;
         }
         ProcedureBuilder.Section hooked = hookableSection(statement);
+        if (hooked != null && javaNames != null) {
+            String caller = currentParagraphName;
+            Origin origin = statement.origin();
+            return () -> emitPerformSection(hooked, from, to, caller, origin);
+        }
         if (hooked != null) {
-            int boundary = nextLocal++;
-            int failure = nextLocal++;
+            int boundary = local("boundary", PROCEDURE_BOUNDARY_DESCRIPTOR);
+            int failure = local("failure", "Ljava/lang/Throwable;");
             String caller = currentParagraphName;
             Origin origin = statement.origin();
             return () -> emitHookedSectionPerform(hooked, from, to, caller, origin,
@@ -4755,6 +4900,102 @@ public final class ProgramGenerator {
             }
         }
         return null;
+    }
+
+    /**
+     * Java へ戻すときの {@code PERFORM 節名}。
+     *
+     * <p>前後の hook を {@code PERFORM} のたびに広げると、COBOL の 1 行が Java の 12 行になり、
+     * 手続きの流れが埋もれる。同じ中身を 1 つのメソッドに置いて呼ぶ (設計 92)。
+     */
+    private void emitPerformSection(ProcedureBuilder.Section section, int from, int to,
+                                    String caller, Origin origin) {
+        performsSection = true;
+        run.visitVarInsn(Opcodes.ALOAD, 0);
+        run.visitLdcInsn(section.name());
+        pushParagraph(from);
+        pushParagraph(to);
+        emitNullableString(caller);
+        emitNullableString(origin == null ? sourceName : origin.fileName());
+        push(origin == null ? 0 : origin.line());
+        run.visitVarInsn(Opcodes.ALOAD, 1);
+        run.visitVarInsn(Opcodes.ALOAD, 2);
+        run.visitVarInsn(Opcodes.ALOAD, ARGUMENTS_LOCAL);
+        run.visitMethodInsn(Opcodes.INVOKESPECIAL, internal, "performSection",
+                PERFORM_SECTION_DESCRIPTOR, false);
+    }
+
+    /** {@link #emitPerformSection} が呼ぶメソッド。中身は {@link #emitHookedSectionPerform} と同じ順に動く。 */
+    private void emitPerformSectionMethod() {
+        if (!performsSection) {
+            return;
+        }
+        MethodVisitor method = writer.visitMethod(Opcodes.ACC_PRIVATE, "performSection",
+                PERFORM_SECTION_DESCRIPTOR, null, null);
+        nameParameters(method, "section", "firstParagraph", "lastParagraph", "caller",
+                "sourceFile", "sourceLine", "storage", "context", "arguments");
+        int boundary = 10;
+        int failure = 11;
+        String after = "(" + PROCEDURE_BOUNDARY_DESCRIPTOR + "Z)V";
+        Label start = new Label();
+        Label mocked = new Label();
+        Label realStart = new Label();
+        Label realEnd = new Label();
+        Label failed = new Label();
+        method.visitCode();
+        method.visitTryCatchBlock(realStart, realEnd, failed, "java/lang/Throwable");
+        method.visitLabel(start);
+        method.visitVarInsn(Opcodes.ALOAD, 8);
+        method.visitLdcInsn(programId);
+        method.visitVarInsn(Opcodes.ALOAD, 1);
+        method.visitVarInsn(Opcodes.ALOAD, 4);
+        method.visitVarInsn(Opcodes.ALOAD, 5);
+        method.visitVarInsn(Opcodes.ILOAD, 6);
+        method.visitVarInsn(Opcodes.ALOAD, 7);
+        method.visitVarInsn(Opcodes.ALOAD, 9);
+        method.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "beforeProcedure",
+                "(" + CONTEXT + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+                        + "Ljava/lang/String;IL" + STORAGE + ";["
+                        + Type.getDescriptor(DataView.class) + ")" + PROCEDURE_BOUNDARY_DESCRIPTOR,
+                false);
+        method.visitVarInsn(Opcodes.ASTORE, boundary);
+        method.visitVarInsn(Opcodes.ALOAD, boundary);
+        method.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "proceedProcedure",
+                "(" + PROCEDURE_BOUNDARY_DESCRIPTOR + ")Z", false);
+        method.visitJumpInsn(Opcodes.IFEQ, mocked);
+        method.visitLabel(realStart);
+        method.visitVarInsn(Opcodes.ALOAD, 0);
+        method.visitVarInsn(Opcodes.ILOAD, 2);
+        method.visitVarInsn(Opcodes.ILOAD, 3);
+        method.visitVarInsn(Opcodes.ALOAD, 7);
+        method.visitVarInsn(Opcodes.ALOAD, 8);
+        method.visitVarInsn(Opcodes.ALOAD, 9);
+        method.visitMethodInsn(Opcodes.INVOKESPECIAL, internal, "performRange",
+                PERFORM_DESCRIPTOR, false);
+        method.visitLabel(realEnd);
+        method.visitVarInsn(Opcodes.ALOAD, boundary);
+        method.visitInsn(Opcodes.ICONST_1);
+        method.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "afterProcedure", after, false);
+        method.visitInsn(Opcodes.RETURN);
+        method.visitLabel(failed);
+        method.visitVarInsn(Opcodes.ASTORE, failure);
+        method.visitVarInsn(Opcodes.ALOAD, boundary);
+        method.visitVarInsn(Opcodes.ALOAD, failure);
+        method.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "afterProcedureFailure",
+                "(" + PROCEDURE_BOUNDARY_DESCRIPTOR
+                        + "Ljava/lang/Throwable;)Ljava/lang/Throwable;", false);
+        method.visitInsn(Opcodes.POP);
+        method.visitVarInsn(Opcodes.ALOAD, failure);
+        method.visitInsn(Opcodes.ATHROW);
+        method.visitLabel(mocked);
+        method.visitVarInsn(Opcodes.ALOAD, boundary);
+        method.visitInsn(Opcodes.ICONST_0);
+        method.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "afterProcedure", after, false);
+        method.visitInsn(Opcodes.RETURN);
+        nameLocals(method, List.of(new Local(boundary, "boundary", PROCEDURE_BOUNDARY_DESCRIPTOR)),
+                start);
+        method.visitMaxs(0, 0);
+        method.visitEnd();
     }
 
     /** before/after hookで囲んだSECTIONの一回分を生成する。 */
@@ -4855,8 +5096,8 @@ public final class ProgramGenerator {
         if (count == null) {
             return;
         }
-        int counter = nextLocal++;
-        int limit = nextLocal++;
+        int counter = local("counter", "I");
+        int limit = local("times", "I");
         body.add(() -> {
             count.run();
             run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "toInt", "(" + DECIMAL + ")I", false);
@@ -4954,10 +5195,13 @@ public final class ProgramGenerator {
         }
 
         int depth = levels.size();
+        // 本体の後で抜けるループは、抜けた先の文まで Java のループの中へ畳まれる。
+        // 続けるかどうかを変数に置けば、do ... while に戻る
+        int repeat = javaNames != null && statement.testAfter() ? local("repeat", "Z") : -1;
         body.add(() -> {
             set.forEach(Runnable::run);
             if (statement.testAfter()) {
-                emitVaryingTestAfter(levels, set, step, tests, once);
+                emitVaryingTestAfter(levels, set, step, tests, once, repeat);
             } else {
                 emitVaryingTestBefore(levels, set, step, tests, once, depth);
             }
@@ -5001,8 +5245,9 @@ public final class ProgramGenerator {
 
     private void emitVaryingTestAfter(List<Statement.Perform.Varying> levels, List<Runnable> set,
                                       List<Runnable> step, List<List<Runnable>> tests,
-                                      Runnable once) {
+                                      Runnable once, int repeat) {
         Label top = new Label();
+        Label decided = new Label();
         run.visitLabel(top);
         once.run();
         for (int k = levels.size() - 1; k >= 0; k--) {
@@ -5014,8 +5259,21 @@ public final class ProgramGenerator {
             for (int inner = k + 1; inner < levels.size(); inner++) {
                 set.get(inner).run();
             }
-            run.visitJumpInsn(Opcodes.GOTO, top);
+            if (repeat < 0) {
+                run.visitJumpInsn(Opcodes.GOTO, top);
+            } else {
+                run.visitInsn(Opcodes.ICONST_1);
+                run.visitVarInsn(Opcodes.ISTORE, repeat);
+                run.visitJumpInsn(Opcodes.GOTO, decided);
+            }
             run.visitLabel(exhausted);
+        }
+        if (repeat >= 0) {
+            run.visitInsn(Opcodes.ICONST_0);
+            run.visitVarInsn(Opcodes.ISTORE, repeat);
+            run.visitLabel(decided);
+            run.visitVarInsn(Opcodes.ILOAD, repeat);
+            run.visitJumpInsn(Opcodes.IFNE, top);
         }
     }
 
@@ -6600,6 +6858,9 @@ public final class ProgramGenerator {
      * 呼び分ける入口が要る。表引きの分岐 1 つで済む。
      */
     private void emitDispatch(int paragraphCount) {
+        for (int i = 0; javaNames != null && i < paragraphCount; i++) {
+            declareNamedInt("PARAGRAPH_" + javaNames.paragraph(i), i);
+        }
         MethodVisitor dispatch = writer.visitMethod(Opcodes.ACC_PRIVATE, "dispatch",
                 DISPATCH_DESCRIPTOR, null, null);
         nameParameters(dispatch, "paragraphIndex", "storage", "context", "arguments");
@@ -6636,7 +6897,7 @@ public final class ProgramGenerator {
             dispatch.visitInsn(Opcodes.IRETURN);
         }
         dispatch.visitLabel(fallthrough);
-        dispatch.visitInsn(Opcodes.ICONST_M1);
+        pushFallThrough(dispatch);
         dispatch.visitInsn(Opcodes.IRETURN);
         dispatch.visitMaxs(0, 0);
         dispatch.visitEnd();
@@ -6674,6 +6935,8 @@ public final class ProgramGenerator {
             perform.visitFieldInsn(Opcodes.GETFIELD, internal, CURRENT_SEGMENT, "I");
             perform.visitVarInsn(Opcodes.ISTORE, saved);
         }
+        Label start = new Label();
+        perform.visitLabel(start);
         perform.visitVarInsn(Opcodes.ILOAD, 1);
         perform.visitVarInsn(Opcodes.ISTORE, pc);
 
@@ -6737,6 +7000,8 @@ public final class ProgramGenerator {
             perform.visitFieldInsn(Opcodes.PUTFIELD, internal, CURRENT_SEGMENT, "I");
         }
         perform.visitInsn(Opcodes.RETURN);
+        nameLocals(perform, List.of(new Local(pc, "paragraph", "I"), new Local(next, "next", "I")),
+                start);
         perform.visitMaxs(0, 0);
         perform.visitEnd();
     }
@@ -6773,6 +7038,8 @@ public final class ProgramGenerator {
                 PARAGRAPH_DESCRIPTOR, null, null);
         nameParameters(run, "storage", "context", "arguments");
         run.visitCode();
+        Label start = new Label();
+        run.visitLabel(start);
         // 書き換えられる段落でもデバッグの節は動く。飛び先を返す前に出す (要件 FR-193)
         debugEntries.get(index).forEach(Runnable::run);
         if (alterInitial[index] != NOT_ALTERABLE) {
@@ -6780,10 +7047,14 @@ public final class ProgramGenerator {
             alterableTransfers.get(index).forEach(Runnable::run);
             // 書き換えられる段落は、飛び先を表から読んで返す。
             // 中身は GO TO 1 つだけなので、これで置き換えてしまってよい
-            run.visitVarInsn(Opcodes.ALOAD, 0);
-            run.visitFieldInsn(Opcodes.GETFIELD, internal, ALTERED, "[I");
-            push(index);
-            run.visitInsn(Opcodes.IALOAD);
+            if (hasAlterable) {
+                run.visitVarInsn(Opcodes.ALOAD, 0);
+                run.visitFieldInsn(Opcodes.GETFIELD, internal, ALTERED, "[I");
+                pushParagraph(index);
+                run.visitInsn(Opcodes.IALOAD);
+            } else {
+                pushParagraph(alterInitial[index]);
+            }
             if (alterInitial[index] == ALTER_UNSET) {
                 // 行き先を持たずに書かれた段落。ALTER される前に通ったら止める
                 Label decided = new Label();
@@ -6799,8 +7070,9 @@ public final class ProgramGenerator {
             return;
         }
         body.forEach(Runnable::run);
-        run.visitInsn(Opcodes.ICONST_M1);
+        pushFallThrough(run);
         run.visitInsn(Opcodes.IRETURN);
+        nameLocals(paragraphLocals.get(index), start);
         run.visitMaxs(0, 0);
         run.visitEnd();
     }
@@ -6825,11 +7097,15 @@ public final class ProgramGenerator {
                 "NO_ARGUMENTS", "[" + Type.getDescriptor(DataView.class));
         // 宣言節だけを動かす入口でも、LOCAL-STORAGE は無ければ読めない
         bridge.visitVarInsn(Opcodes.ASTORE, 5);
+        Label named = new Label();
+        bridge.visitLabel(named);
         emitLocalStorage(bridge, 5);
         bridge.visitVarInsn(Opcodes.ALOAD, 5);
         bridge.visitMethodInsn(Opcodes.INVOKESPECIAL, internal, "performRange",
                 PERFORM_DESCRIPTOR, false);
         bridge.visitInsn(Opcodes.RETURN);
+        nameLocals(bridge, List.of(new Local(5, "arguments",
+                "[" + Type.getDescriptor(DataView.class))), named);
         bridge.visitMaxs(0, 0);
         bridge.visitEnd();
     }
@@ -6913,6 +7189,9 @@ public final class ProgramGenerator {
     /** 段落ごとの、書かれたままの飛び先。書き換えられない段落は {@code -1}。 */
     private int[] alterInitial = new int[0];
 
+    /** {@code ALTER} を書いているか。 */
+    private boolean altersGoTo;
+
     /** 段落ごとの、デバッグの節を動かす命令の並び (要件 FR-193)。 */
     private List<List<Runnable>> debugEntries = new ArrayList<>();
 
@@ -6927,6 +7206,15 @@ public final class ProgramGenerator {
 
     private String paragraphMethod(int index) {
         return "paragraph$" + (javaNames == null ? index : javaNames.paragraph(index));
+    }
+
+    /** 段落を最後まで流れたことを示す値。 */
+    private void pushFallThrough(MethodVisitor method) {
+        if (javaNames == null) {
+            method.visitInsn(Opcodes.ICONST_M1);
+        } else {
+            pushNamedInt(method, "FALL_THROUGH", -1);
+        }
     }
 
     private void pushParagraph(int index) {
@@ -7052,7 +7340,7 @@ public final class ProgramGenerator {
         body.add(() -> {
             source.run();
             address.run();
-            push(size);
+            pushItemLength(target.item(), size);
             push(characters);
             run.visitMethodInsn(Opcodes.INVOKESTATIC, UTF8, "move",
                     "([BL" + STORAGE + ";III)V", false);
@@ -7535,7 +7823,7 @@ public final class ProgramGenerator {
             return;
         }
         boolean floatingOperand = floating;
-        int slot = nextLocal++;
+        int slot = local("result", DECIMAL);
         List<Runnable> stores = new ArrayList<>();
         for (Statement.Arithmetic.Target target : statement.targets()) {
             Runnable load = () -> run.visitVarInsn(Opcodes.ALOAD, slot);
@@ -7566,8 +7854,8 @@ public final class ProgramGenerator {
      */
     private void planCheckedCompute(Statement.Compute statement, Runnable value,
                                     List<Runnable> body) {
-        int flag = nextLocal++;
-        int slot = nextLocal++;
+        int flag = local("sizeError", "Z");
+        int slot = local("result", DECIMAL);
         List<Runnable> stores = new ArrayList<>();
         for (Statement.Arithmetic.Target target : statement.targets()) {
             Runnable store = planCheckedStore(target, slot, flag, statement.origin());
@@ -7883,7 +8171,7 @@ public final class ProgramGenerator {
      * 局所変数へ取る。計算の途中で飛ぶと、作用対象のスタックが揃わなくなるためである。
      */
     private void planCheckedArithmetic(Statement.Arithmetic statement, List<Runnable> body) {
-        int flag = nextLocal++;
+        int flag = local("sizeError", "Z");
         // 被演算子は受取項目より先に、1 度だけ読む。条件文の中で読むので
         // 「旗を立てる前」ではなく<b>受取項目の並びの先頭</b>へ置く
         List<Runnable> prologue = new ArrayList<>();
@@ -7960,8 +8248,8 @@ public final class ProgramGenerator {
                 ? "NEAREST_AWAY_FROM_ZERO"
                 : "TRUNCATION";
 
-        int quotient = nextLocal++;
-        int remainder = nextLocal++;
+        int quotient = local("quotient", DECIMAL);
+        int remainder = local("remainder", DECIMAL);
         Runnable compute = () -> {
             dividend.run();
             divisor.run();
@@ -8011,7 +8299,7 @@ public final class ProgramGenerator {
      */
     private void planCheckedDivideRemainder(Statement.DivideRemainder statement, Runnable compute,
                                             int quotient, int remainder, List<Runnable> body) {
-        int flag = nextLocal++;
+        int flag = local("sizeError", "Z");
         Runnable storeQuotient = planCheckedStore(statement.quotient(), quotient, flag,
                 statement.origin());
         Runnable storeRemainder = planCheckedStore(statement.remainder(), remainder, flag,
@@ -8065,7 +8353,7 @@ public final class ProgramGenerator {
             group.operations().forEach(operation -> planArithmetic(operation, body));
             return;
         }
-        int flag = nextLocal++;
+        int flag = local("sizeError", "Z");
         List<Runnable> operations = new ArrayList<>();
         for (Statement.Arithmetic operation : group.operations()) {
             List<Integer> slots = planOperandSlots(operation, operations);
@@ -8094,13 +8382,13 @@ public final class ProgramGenerator {
         if (read == null) {
             return null;
         }
-        int result = nextLocal++;
+        int result = local("result", DECIMAL);
         Runnable store = planCheckedStore(target, result, flag, statement.origin());
         if (store == null) {
             return null;
         }
 
-        int folded = nextLocal++;
+        int folded = local("operands", DECIMAL);
         Runnable fold = operatorOf(statement.fold(), scale, rounding);
         Runnable accumulate = operatorOf(statement.accumulate(), scale, rounding);
         boolean foldDivides = statement.fold() == Statement.Arithmetic.Operator.DIVIDE;
@@ -8175,7 +8463,7 @@ public final class ProgramGenerator {
             if (push == null) {
                 return null;
             }
-            int slot = nextLocal++;
+            int slot = local("operand", DECIMAL);
             slots.add(slot);
             loads.add(() -> {
                 push.run();
@@ -8420,7 +8708,7 @@ public final class ProgramGenerator {
                 value = () -> {
                     run.visitVarInsn(Opcodes.ALOAD, 2);
                     pointer.run();
-                    push(length);
+                    pushItemLength(record, length);
                     run.visitLdcInsn(item);
                     run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "addressed",
                             "(" + CONTEXT + "L" + STORAGE + ";IILjava/lang/String;)L" + DATA_VIEW + ";", false);
@@ -8432,7 +8720,7 @@ public final class ProgramGenerator {
                 }
                 value = () -> {
                     target.run();
-                    push(length);
+                    pushItemLength(record, length);
                     run.visitLdcInsn(item);
                     run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "addressView",
                             "(L" + STORAGE + ";IILjava/lang/String;)L" + DATA_VIEW + ";", false);
@@ -8837,11 +9125,19 @@ public final class ProgramGenerator {
     }
 
     private void pushNamedInt(String name, int value) {
+        pushNamedInt(run, name, value);
+    }
+
+    private void declareNamedInt(String name, int value) {
         if (javaNames.declareField(name)) {
             writer.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
                     name, "I", null, value).visitEnd();
         }
-        run.visitFieldInsn(Opcodes.GETSTATIC, internal, name, "I");
+    }
+
+    private void pushNamedInt(MethodVisitor method, String name, int value) {
+        declareNamedInt(name, value);
+        method.visitFieldInsn(Opcodes.GETSTATIC, internal, name, "I");
     }
 
     /**
@@ -9263,7 +9559,7 @@ public final class ProgramGenerator {
         String key = "N:" + item.picture().source() + ":" + usage + ":" + item.signPosition()
                 + ":" + decimalPoint;
         return constants.computeIfAbsent(key, k -> {
-            String name = "N" + constants.size();
+            String name = constantName("N", "PIC", item.picture().source() + " " + usage);
             return new Constant(name, NUMERIC_ITEM, () -> {
                 clinit.visitLdcInsn(item.picture().source());
                 clinit.visitFieldInsn(Opcodes.GETSTATIC, Type.getInternalName(Usage.class),
@@ -9311,7 +9607,7 @@ public final class ProgramGenerator {
         String key = "P:" + picture.source() + ":" + decimalPoint + ":" + blank + ":"
                 + picture.isNationalEdited();
         return constants.computeIfAbsent(key, k -> {
-            String name = "P" + constants.size();
+            String name = constantName("P", "EDIT", picture.source());
             return new Constant(name, PICTURE, () -> {
                 clinit.visitLdcInsn(picture.source());
                 clinit.visitLdcInsn((int) currency);
@@ -9335,11 +9631,33 @@ public final class ProgramGenerator {
         }).name();
     }
 
+    /** 定数の名前。Java へ戻すときは中身の分かる名前、クラスの出力では短い番号にする。 */
+    private String constantName(String shortKind, String kind, String value) {
+        return javaNames == null ? shortKind + constants.size() : javaNames.constant(kind, value);
+    }
+
+    /** 文字として書いても同じバイト列に戻るときだけ、その文字列を返す。 */
+    private String readable(byte[] bytes) {
+        String text = codePage.decode(bytes);
+        return bytes.length > 0 && text.chars().noneMatch(c -> Character.isISOControl(c) || c == 0xFFFD)
+                && Arrays.equals(codePage.encode(text), bytes) ? text : null;
+    }
+
     private String bytesConstant(byte[] bytes) {
         String latin1 = new String(bytes, StandardCharsets.ISO_8859_1);
+        String text = javaNames == null ? null : readable(bytes);
         return constants.computeIfAbsent("B:" + latin1, k -> {
-            String name = "B" + constants.size();
+            String name = text == null ? constantName("B", "BYTES", "")
+                    : constantName("B", "TEXT", text.isBlank() ? "SPACE" : text);
             return new Constant(name, "[B", () -> {
+                if (text != null) {
+                    loadCodePage(clinit);
+                    clinit.visitLdcInsn(text);
+                    clinit.visitMethodInsn(Opcodes.INVOKEVIRTUAL,
+                            Type.getInternalName(CodePage.class), "encode",
+                            "(Ljava/lang/String;)[B", false);
+                    return;
+                }
                 clinit.visitLdcInsn(latin1);
                 clinit.visitMethodInsn(Opcodes.INVOKESTATIC, SUPPORT, "bytes",
                         "(Ljava/lang/String;)[B", false);
@@ -9356,7 +9674,7 @@ public final class ProgramGenerator {
     private String collatingConstant(byte[] table) {
         String bytes = bytesConstant(table);
         return constants.computeIfAbsent("C:" + bytes, k -> {
-            String name = "C" + constants.size();
+            String name = constantName("C", "COLLATING", "");
             return new Constant(name, COLLATING, () -> {
                 clinit.visitFieldInsn(Opcodes.GETSTATIC, internal, bytes, "[B");
                 clinit.visitMethodInsn(Opcodes.INVOKESTATIC,
@@ -9370,7 +9688,7 @@ public final class ProgramGenerator {
     private void loadCollating() {
         if (collating == null) {
             String field = constants.computeIfAbsent("C:native", k -> {
-                String name = "C" + constants.size();
+                String name = constantName("C", "COLLATING", "");
                 return new Constant(name, COLLATING, () -> clinit.visitMethodInsn(
                         Opcodes.INVOKESTATIC, Type.getInternalName(CollatingSequence.class),
                         "nativeOrder", "()" + COLLATING, false));
@@ -9384,7 +9702,7 @@ public final class ProgramGenerator {
     private String decimalConstant(Decimal value) {
         String text = value.toBigDecimal().toPlainString();
         return constants.computeIfAbsent("D:" + text, k -> {
-            String name = "D" + constants.size();
+            String name = constantName("D", value.signum() < 0 ? "MINUS" : "NUMBER", text);
             return new Constant(name, DECIMAL, () -> {
                 clinit.visitLdcInsn(text);
                 clinit.visitMethodInsn(Opcodes.INVOKESTATIC,
@@ -9612,16 +9930,20 @@ public final class ProgramGenerator {
     }
 
     private void loadCodePage() {
+        loadCodePage(run);
+    }
+
+    private void loadCodePage(MethodVisitor method) {
         if (codePage == CodePages.DEFAULT) {
-            run.visitFieldInsn(Opcodes.GETSTATIC, Type.getInternalName(CodePages.class),
+            method.visitFieldInsn(Opcodes.GETSTATIC, Type.getInternalName(CodePages.class),
                     "DEFAULT", CODE_PAGE);
             return;
         }
         // 翻訳時に選んだコードページ (CODEPAGE オプション) で読み書きする。以前はいつも
         // IBM-1047 を積んでいたので、CODEPAGE(939) で翻訳したプログラムの DBCS や
         // 英小文字が、実行時に別の字として読まれていた
-        run.visitLdcInsn(codePage.name());
-        run.visitMethodInsn(Opcodes.INVOKESTATIC, Type.getInternalName(CodePages.class),
+        method.visitLdcInsn(codePage.name());
+        method.visitMethodInsn(Opcodes.INVOKESTATIC, Type.getInternalName(CodePages.class),
                 "forName", "(Ljava/lang/String;)" + CODE_PAGE, false);
     }
 
@@ -9859,6 +10181,7 @@ public final class ProgramGenerator {
     private void planAlter(Statement.Alter statement, List<Runnable> body) {
         // ALTER も見張られる文である。DEBUG-LINE はこの文の行番号になる (要件 FR-193)
         planDebugLine(statement.origin(), "", body);
+        altersGoTo = true;
         List<int[]> changes = new ArrayList<>();
         for (Statement.Alter.Change change : statement.changes()) {
             int from = paragraphNames.indexOf(change.from());
@@ -9874,8 +10197,8 @@ public final class ProgramGenerator {
             for (int[] change : changes) {
                 run.visitVarInsn(Opcodes.ALOAD, 0);
                 run.visitFieldInsn(Opcodes.GETFIELD, internal, ALTERED, "[I");
-                push(change[0]);
-                push(change[1]);
+                pushParagraph(change[0]);
+                pushParagraph(change[1]);
                 run.visitInsn(Opcodes.IASTORE);
             }
         });

@@ -101,7 +101,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の GO TO は選択値と PERFORM 範囲を従来のクラス出力と同じように扱う")
-    void directJavaPreservesParagraphTransfers(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesParagraphTransfers(@TempDir Path work) throws Exception {
         Path source = work.resolve("JUMPS.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -159,8 +159,8 @@ class MainTest {
         Main.main(new String[] {"--free", "--emit-java", "-d", generated.toString(), source.toString()});
         Path java = generated.resolve("cobol/generated/JUMPS.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
-        assertTrue(text.contains("case 2 -> { return PARAGRAPH_CHOSEN_PATH; }"));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
+        assertTrue(text.contains("case 2:\n"));
         assertTrue(text.contains("return PARAGRAPH_OUTSIDE_RANGE;"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
@@ -173,7 +173,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の NEXT SENTENCE と EXIT は対応する範囲だけを抜ける")
-    void directJavaPreservesStructuredExits(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesStructuredExits(@TempDir Path work) throws Exception {
         Path source = work.resolve("EXITS.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -234,10 +234,10 @@ class MainTest {
         Main.main(new String[] {"--free", "--emit-java", "-d", generated.toString(), source.toString()});
         Path java = generated.resolve("cobol/generated/EXITS.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("break sentence"));
-        assertTrue(text.contains("break performEnd"));
-        assertTrue(text.contains("break performCycle"));
-        assertTrue(text.contains("return -(PARAGRAPH_SEC_LAST + 2);"));
+        assertTrue(text.contains("// IF TOTAL = 2 NEXT SENTENCE END-IF"));
+        assertTrue(text.contains("// EXIT PERFORM\n"));
+        assertTrue(text.contains("// EXIT PERFORM CYCLE\n"));
+        assertTrue(text.contains("return AFTER_SEC_LAST;"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
@@ -249,7 +249,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の EVALUATE は級条件と複数主語を使い、最初に一致した WHEN だけを実行する")
-    void directJavaPreservesEvaluateOrder(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesEvaluateOrder(@TempDir Path work) throws Exception {
         Path source = work.resolve("CHOICES.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -308,7 +308,7 @@ class MainTest {
         assertTrue(text.contains("ClassTest.numeric("));
         assertTrue(text.contains("ClassTest.alphabetic("));
         assertTrue(text.contains("ClassTest.member("));
-        assertTrue(text.contains("ClassTest.SIGNS_PREFERRED"));
+        assertTrue(text.contains("CLASS HEXDIGIT IS"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
@@ -319,7 +319,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の添字と部分参照は固定長の表と SSRANGE を扱う")
-    void directJavaPreservesTableAndSliceAccess(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesTableAndSliceAccess(@TempDir Path work) throws Exception {
         String declarations = """
                 IDENTIFICATION DIVISION.
                 PROGRAM-ID. TABLES.
@@ -395,15 +395,15 @@ class MainTest {
                     generated.toString(), source.toString()});
             Path java = generated.resolve("cobol/generated/TABLES.java");
             String text = Files.readString(java);
-            assertTrue(text.contains("int next = switch (paragraph)"));
+            assertTrue(text.contains("// PROCEDURE DIVISION."));
             assertTrue(text.contains("Ops.checkSubscript("));
-            assertTrue(text.contains("LENGTH_TABLE_DATA$ROW_DATA"));
+            assertTrue(text.contains("OFFSET_CELL_TEXT"));
             assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                     "--release", "21", "-classpath", System.getProperty("java.class.path"),
                     "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
             if (body.contains("ADD 3")) {
-                assertTrue(text.contains("NUMERIC_IDX_CELL_IX"));
-                assertTrue(text.contains("break search"));
+                assertTrue(text.contains("OFFSET_IDX_CELL_IX"));
+                assertTrue(text.contains("AT END"));
                 List<String> expected = List.of("AXYD", "YD", "XY", "08", "AXYD",
                         "FOUND 3", "EXHAUSTED", "INDEX 4", "AFTER SENTENCE");
                 assertEquals(expected, runProgram(binary, "TABLES"));
@@ -420,7 +420,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の SEARCH ALL は昇順と降順の複合キーを使い、探索後の指標を保つ")
-    void directJavaPreservesBinarySearch(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesBinarySearch(@TempDir Path work) throws Exception {
         Path source = work.resolve("FINDKEY.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -472,10 +472,10 @@ class MainTest {
                 generated.toString(), source.toString()});
         Path java = generated.resolve("cobol/generated/FINDKEY.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
-        assertTrue(text.contains("Ops.storeInteger(middle"));
-        assertTrue(text.contains("-Integer.signum(Ops.compareAlphanumeric("));
-        assertTrue(text.contains("break searchAll"));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
+        assertTrue(text.contains("int low = "));
+        assertTrue(text.contains("int high = "));
+        assertTrue(text.contains("int compared = "));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
@@ -486,7 +486,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java 出力は可変長の表の探索範囲、後続項目の位置、群の送出長を保つ")
-    void directJavaPreservesDependingOnTables(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesDependingOnTables(@TempDir Path work) throws Exception {
         Path source = work.resolve("DYNTABLE.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -542,10 +542,10 @@ class MainTest {
                 source.toString()});
         Path java = generated.resolve("cobol/generated/DYNTABLE.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
-        assertTrue(text.contains("Ops.toInt(Ops.readNumeric(NUMERIC_ACTIVE_COUNT,"));
-        assertTrue(text.contains("OFFSET_TABLE_DATA$TAIL_TEXT - (3 - Ops.readInteger("));
-        assertTrue(text.contains("LENGTH_TABLE_DATA - (3 - Ops.readInteger("));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
+        assertTrue(text.contains("storage, OFFSET_ACTIVE_COUNT)"));
+        assertTrue(text.contains("OFFSET_TAIL_TEXT"));
+        assertTrue(text.contains("LENGTH_TABLE_DATA"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
@@ -557,7 +557,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java 出力の ACCEPT と INITIALIZE はクラス出力と同じ入力と初期化規則を使う")
-    void directJavaPreservesAcceptAndInitialize(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesAcceptAndInitialize(@TempDir Path work) throws Exception {
         Path source = work.resolve("INPUTINIT.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -598,10 +598,10 @@ class MainTest {
                 source.toString()});
         Path java = generated.resolve("cobol/generated/INPUTINIT.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
         assertTrue(text.contains("Ops.acceptLine(context, LENGTH_INPUT_TEXT)"));
         assertTrue(text.contains("Ops.register(context, \"DATE_YYYYMMDD\")"));
-        assertTrue(text.contains("Ops.moveAlphanumeric(INITIALIZE_WORK_REC$"));
+        assertTrue(text.contains("// INITIALIZE WORK-REC"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
@@ -618,7 +618,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の編集転記は PICTURE の挿入文字、符号、桁位置を保つ")
-    void directJavaPreservesEditedMoves(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesEditedMoves(@TempDir Path work) throws Exception {
         Path source = work.resolve("EDITMOVE.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -656,7 +656,7 @@ class MainTest {
                 source.toString()});
         Path java = generated.resolve("cobol/generated/EDITMOVE.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
         assertTrue(text.contains("Ops.moveNumericEdited("));
         assertTrue(text.contains("Ops.deEdit("));
         assertTrue(text.contains("Ops.moveAlphanumericEdited("));
@@ -671,7 +671,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java 出力は国字の転記、編集、部分参照、比較を保つ")
-    void directJavaPreservesNationalMoves(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesNationalMoves(@TempDir Path work) throws Exception {
         Path source = work.resolve("NATMOVE.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -710,13 +710,13 @@ class MainTest {
                 generated.toString(), source.toString()});
         Path java = generated.resolve("cobol/generated/NATMOVE.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
         assertTrue(text.contains("National.move("));
         assertTrue(text.contains("National.compare("));
         assertTrue(text.contains("National.toDisplay("));
         assertTrue(text.contains(".asNational()"));
         assertTrue(text.contains("Ops.deEditNational("));
-        assertTrue(text.contains("LENGTH_NAT_TEXT / 2"));
+        assertTrue(text.contains("OFFSET_NAT_TEXT"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));
@@ -727,7 +727,7 @@ class MainTest {
 
     @Test
     @DisplayName("Java の STRING は区切り、可変長の送出、ポインタ、あふれ分岐を保つ")
-    void directJavaPreservesString(@TempDir Path work) throws Exception {
+    void emittedJavaPreservesString(@TempDir Path work) throws Exception {
         Path source = work.resolve("JOINPART.cbl");
         Files.writeString(source, """
                 IDENTIFICATION DIVISION.
@@ -777,11 +777,11 @@ class MainTest {
                 source.toString()});
         Path java = generated.resolve("cobol/generated/JOINPART.java");
         String text = Files.readString(java);
-        assertTrue(text.contains("int next = switch (paragraph)"));
-        assertTrue(text.contains("StringVerb.Source.bySize("));
-        assertTrue(text.contains("StringVerb.Source.delimitedBy("));
-        assertTrue(text.contains("Ops.storeInteger(stringResult1.pointer(),"));
-        assertTrue(text.contains("if (stringResult1.overflow())"));
+        assertTrue(text.contains("// PROCEDURE DIVISION."));
+        assertTrue(text.contains("Source.bySize("));
+        assertTrue(text.contains("Source.delimitedBy("));
+        assertTrue(text.contains("Ops.storeInteger(stringResult.pointer(),"));
+        assertTrue(text.contains("if (stringResult.overflow())"));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "21", "-classpath", System.getProperty("java.class.path"),
                 "-encoding", "UTF-8", "-d", recompiled.toString(), java.toString()));

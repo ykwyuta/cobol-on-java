@@ -14,8 +14,18 @@ public enum ProgramOutput {
     }
 
     public void write(Path root, Map<String, byte[]> classes) throws IOException {
+        write(root, classes, Map.of());
+    }
+
+    /**
+     * まとめて書き出す。
+     *
+     * @param notes 逆コンパイルした Java へ戻す原文。キーはクラス名。クラスの出力では使わない
+     */
+    public void write(Path root, Map<String, byte[]> classes, Map<String, SourceNotes> notes)
+            throws IOException {
         if (this == JAVA) {
-            for (var source : JavaDecompiler.decompile(classes).entrySet()) {
+            for (var source : JavaSource.decompile(classes, notes).entrySet()) {
                 JavaSource.write(root, source.getKey(), source.getValue());
             }
         } else {

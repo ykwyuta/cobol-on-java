@@ -440,28 +440,28 @@ class ProgramBuildTest {
         String cobolJava = Files.readString(sources.resolve("cobol/generated/GREET.java"));
         assertTrue(cobolJava.contains("paragraph$SPEAK("));
         assertTrue(cobolJava.contains("paragraph$ENTRY$GREETALT("));
-        assertTrue(cobolJava.contains("performRange(PARAGRAPH_SPEAK,"));
+        assertTrue(cobolJava.contains("performSection(\"SPEAK\", PARAGRAPH_SPEAK, PARAGRAPH_ENTRY$GREETALT,"));
         assertTrue(cobolJava.contains("Storage storage, ProgramContext context, DataView[] arguments"));
         assertTrue(cobolJava.contains(", OFFSET_FIRST_REC$ITEM_TEXT, LENGTH_FIRST_REC$ITEM_TEXT,"));
         assertTrue(cobolJava.contains("Ops.read(storage, OFFSET_SECOND_REC$ITEM_TEXT,"));
-        assertTrue(cobolJava.contains("OFFSET_WS_TABLE$ROW_TEXT +"));
-        String directJava = Files.readString(sources.resolve("cobol/generated/SECOND.java"));
-        assertTrue(directJava.contains("int next = switch (paragraph)"));
-        assertTrue(directJava.contains("if ((Ops.compareAlphanumeric("));
-        assertTrue(directJava.contains("do {"));
-        assertTrue(directJava.contains("int limit1 = Ops.toInt(Ops.readNumeric(NUMERIC_WS_COUNT"));
-        assertTrue(directJava.contains("for (int iteration1 = 0; iteration1 < limit1; iteration1++)"));
-        assertTrue(directJava.contains(".withTruncMode(TruncMode.BIN)"));
-        assertTrue(directJava.contains("Ops.compareNumeric("));
-        assertTrue(directJava.contains("Ops.displayPacked(NUMERIC_WS_PACKED"));
-        assertTrue(directJava.contains("for (Ops.store("));
-        assertTrue(directJava.contains("Ops.storeChecked("));
-        assertTrue(directJava.contains("Ops.divide("));
-        assertTrue(directJava.contains("catch (DecimalDivideException ignored)"));
-        assertTrue(directJava.contains("Ops.remainder("));
-        assertTrue(directJava.contains("Ops.storeEdited(quotient"));
-        assertTrue(directJava.contains("NUMERIC_PAIR_B$N3"));
-        assertTrue(directJava.contains("performRange(PARAGRAPH_SAY_LINE, PARAGRAPH_SAY_LINE,"));
+        assertTrue(cobolJava.contains("OFFSET_ROW_TEXT +"));
+        String secondJava = Files.readString(sources.resolve("cobol/generated/SECOND.java"));
+        assertTrue(secondJava.contains("// PROCEDURE DIVISION."));
+        assertTrue(secondJava.contains("if (Ops.compareAlphanumeric("));
+        assertTrue(secondJava.contains("} while (repeat);"));
+        assertTrue(secondJava.contains("int times = Ops.toInt(Ops.readNumeric("));
+        assertTrue(secondJava.contains("for (int counter = 0; counter < times; counter++)"));
+        assertTrue(secondJava.contains(".withTruncMode(TruncMode.BIN)"));
+        assertTrue(secondJava.contains("Ops.compareNumeric("));
+        assertTrue(secondJava.contains("Ops.displayPacked("));
+        assertTrue(secondJava.contains("// PERFORM VARYING "));
+        assertTrue(secondJava.contains("Ops.storeChecked("));
+        assertTrue(secondJava.contains("Ops.divide("));
+        assertTrue(secondJava.contains("catch (DecimalDivideException caught)"));
+        assertTrue(secondJava.contains("Ops.remainder("));
+        assertTrue(secondJava.contains("Ops.storeEdited(quotient"));
+        assertTrue(secondJava.contains("OFFSET_PAIR_B$N3"));
+        assertTrue(secondJava.contains("performRange(PARAGRAPH_SAY_LINE, PARAGRAPH_SAY_LINE,"));
 
         List<String> javac = new ArrayList<>(List.of(
                 "--release", "21", "-encoding", "UTF-8", "-classpath",

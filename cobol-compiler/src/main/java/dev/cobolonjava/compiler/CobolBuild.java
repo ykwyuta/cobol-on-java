@@ -12,8 +12,8 @@ import dev.cobolonjava.compiler.source.FreeFormatReader;
 import dev.cobolonjava.compiler.source.LanguageEnvironmentCopyBookResolver;
 import dev.cobolonjava.compiler.source.Preprocessor;
 import dev.cobolonjava.runtime.interop.DeployCatalogManifest;
-import dev.cobolonjava.source.JavaSource;
 import dev.cobolonjava.source.ProgramOutput;
+import dev.cobolonjava.source.SourceNotes;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -104,19 +104,14 @@ public final class CobolBuild {
             Map<String, CobolCompiler.Compiled> programs = new LinkedHashMap<>();
             result.programs().forEach(program -> programs.put(program.className(), program));
             Map<String, byte[]> classes = new LinkedHashMap<>();
+            Map<String, SourceNotes> notes = new LinkedHashMap<>();
             for (CobolCompiler.Compiled program : programs.values()) {
-                if (program.javaSource() == null) {
-                    classes.put(program.className(), program.classFile());
+                classes.put(program.className(), program.classFile());
+                if (program.sourceNotes() != null) {
+                    notes.put(program.className(), program.sourceNotes());
                 }
             }
-            if (!classes.isEmpty()) {
-                output.write(request.output(), classes);
-            }
-            for (CobolCompiler.Compiled program : programs.values()) {
-                if (program.javaSource() != null) {
-                    JavaSource.write(request.output(), program.className(), program.javaSource());
-                }
-            }
+            output.write(request.output(), classes, notes);
             deployed.addAll(result.programs());
         }
         // 全件失敗でも空catalogを書き、以前の成功ビルドのcatalogを残さない。
