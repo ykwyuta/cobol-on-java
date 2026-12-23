@@ -14,7 +14,7 @@ import java.util.Optional;
  *
  * <p>{@code LINK} / {@code XCTL}の{@code CHANNEL}、{@code RETURN}のデータ名のTRANSID / LENGTH、
  * {@code HANDLE ABEND PROGRAM}、{@code SUSPEND}、{@code INQUIRE PROGRAM}、containerの
- * DELETE / MOVE / browse、counterを扱う。function codeはCICS TS 5.5の
+ * DELETE / MOVE / browse、counter、mapを使わない{@code SEND} / {@code RECEIVE}を扱う。function codeはCICS TS 5.5の
  * 「Function codes of EXEC CICS commands」の表による。
  */
 public final class CicsExtendedCommands {
@@ -29,7 +29,7 @@ public final class CicsExtendedCommands {
     }
 
     /** 1つの命令のoption。値はデータ域、定数、または無し。 */
-    private record Options(ProgramContext context, String[] names, String[] literals, DataView[] areas) {
+    record Options(ProgramContext context, String[] names, String[] literals, DataView[] areas) {
 
         private int find(String name) {
             for (int i = 0; i < names.length; i++) {
@@ -56,6 +56,12 @@ public final class CicsExtendedCommands {
             }
             return (areas[i] != null ? context.codePage().decode(areas[i].toByteArray()) : literals[i])
                     .stripTrailing();
+        }
+
+        /** 定数かデータ域の byte。 */
+        byte[] bytes(String name) {
+            int i = find(name);
+            return areas[i] != null ? areas[i].toByteArray() : context.codePage().encode(literals[i]);
         }
 
         /** 2進のデータ域か整数の定数。書かれていなければnull。 */
@@ -127,6 +133,12 @@ public final class CicsExtendedCommands {
             case "HANDLE ABEND" -> {
                 execution.handleAbendProgram(ProgramId.of(options.text("PROGRAM")).value());
                 return normal(context, 0x0E0E, command);
+            }
+            case "SEND" -> {
+                return CicsTerminalCommands.send(options, execution, suppress);
+            }
+            case "RECEIVE" -> {
+                return CicsTerminalCommands.receive(options, execution, suppress);
             }
             case "SUSPEND" -> {
                 Thread.yield();

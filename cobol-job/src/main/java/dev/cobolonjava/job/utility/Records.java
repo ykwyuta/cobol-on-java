@@ -2,9 +2,11 @@ package dev.cobolonjava.job.utility;
 
 import dev.cobolonjava.runtime.codepage.CodePage;
 import dev.cobolonjava.runtime.file.DataSetAttributes;
+import dev.cobolonjava.runtime.file.DataSetOpenException;
 import dev.cobolonjava.runtime.file.RecordFormat;
 import dev.cobolonjava.runtime.file.RecordFraming;
 import java.io.ByteArrayOutputStream;
+import java.nio.file.Path;
 import java.util.List;
 
 /**
@@ -42,6 +44,51 @@ final class Records {
 
     /** 切り出したレコードと、そのバイト列を書き戻すための属性。 */
     record Framed(byte[] bytes, DataSetAttributes attributes) {
+    }
+
+    /**
+     * 書き先の属性。{@code DD} の記述だけがあれば、それを優先する (暫定判断 P-206)。
+     *
+     * @param supplied 道具が書こうとしている属性
+     */
+    static DataSetAttributes target(Path to, DataSetAttributes supplied) {
+        if (!DataSetAttributes.describedOnly(to)) {
+            return supplied;
+        }
+        // 改行で切る形はここだけのものである。ホストでは 80 バイトの固定長であり、記述もそれに重ねる
+        return DataSetAttributes.read(to, supplied.format() == RecordFormat.LINE
+                ? new DataSetAttributes(RecordFormat.FIXED, supplied.recordLength(), supplied.codePage())
+                : supplied);
+    }
+
+    /** 切れ目が同じか。可変長では最大長の違いは切れ目を変えない。 */
+    static boolean alike(DataSetAttributes one, DataSetAttributes other) {
+        return one.format() == other.format()
+                && (one.format() != RecordFormat.FIXED || one.recordLength() == other.recordLength());
+    }
+
+    /**
+     * レコードを書き先の様式へ合わせる。
+     *
+     * <p>固定長へは {@code fill} で埋め、長ければ切る。長さの食い違いを許すかは道具ごとに違うので、
+     * 許さない道具は呼ぶ前に断る。可変長から固定長へは、どの道具も黙っては変えない。
+     *
+     * @param records 可変長なら RDW を含むレコード
+     */
+    static Framed fitted(Path to, List<byte[]> records, DataSetAttributes from, DataSetAttributes target,
+                         byte fill) {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        if (target.format() == RecordFormat.FIXED && from.format() != RecordFormat.VARIABLE) {
+            for (byte[] record : records) {
+                buffer.writeBytes(SortField.padded(record, target.recordLength(), fill));
+            }
+        } else if (target.format() == RecordFormat.VARIABLE && from.format() == RecordFormat.VARIABLE) {
+            records.forEach(buffer::writeBytes);
+        } else {
+            // ホストでは開くときに S013 になる
+            throw new DataSetOpenException("the RECFM of the DD conflicts with the records to write", to);
+        }
+        return new Framed(buffer.toByteArray(), target);
     }
 
     /**

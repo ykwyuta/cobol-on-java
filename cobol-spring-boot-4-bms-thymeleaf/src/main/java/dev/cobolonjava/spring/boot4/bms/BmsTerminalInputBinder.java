@@ -19,8 +19,8 @@ import java.util.regex.Pattern;
  */
 public final class BmsTerminalInputBinder {
 
-    /** {@code bms.NAME.occurrence}。名前は BMS の field 名の文字に限る。 */
-    private static final Pattern FIELD = Pattern.compile("bms\\.([A-Za-z0-9@#$]{1,30})\\.(\\d{1,4})");
+    /** {@code bms.NAME.occurrence}。行をまたぐ field は、行ごとに field の先頭からの桁を後ろに付ける。 */
+    private static final Pattern FIELD = Pattern.compile("bms\\.([A-Za-z0-9@#$]{1,30})\\.(\\d{1,4})(?:\\.(\\d{1,4}))?");
     private static final int MAX_FIELDS = 1920;
     private static final int MAX_VALUE_LENGTH = 1920;
 
@@ -46,7 +46,8 @@ public final class BmsTerminalInputBinder {
             if (occurrence < 1) {
                 throw new IllegalArgumentException("BMS field occurrence is 1-based: " + parameter.getKey());
             }
-            fields.add(new BmsTerminalInput.FieldInput(matcher.group(1).toUpperCase(Locale.ROOT), occurrence, value));
+            fields.add(new BmsTerminalInput.FieldInput(matcher.group(1).toUpperCase(Locale.ROOT), occurrence, value,
+                    matcher.group(3) == null ? -1 : Integer.parseInt(matcher.group(3))));
             if (fields.size() > MAX_FIELDS) {
                 throw new IllegalArgumentException("too many BMS fields");
             }

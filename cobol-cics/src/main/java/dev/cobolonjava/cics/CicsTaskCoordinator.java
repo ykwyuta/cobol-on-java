@@ -254,12 +254,10 @@ public final class CicsTaskCoordinator {
         return Optional.of(lease);
     }
 
-    /** 会話へ残すのは map の画面だけである。文字だけの画面は RECEIVE MAP と照合できない。 */
+    /** 会話へ残す画面。文字だけの画面も、次の task の RECEIVE が照合できる形にする。 */
     private static Optional<dev.cobolonjava.cics.bms.BmsScreenSnapshot> mapScreenOf(
             TaskCompletion completion) {
-        return completion.screen()
-                .filter(CicsTerminalScreen.MapScreen.class::isInstance)
-                .map(screen -> ((CicsTerminalScreen.MapScreen) screen).snapshot());
+        return completion.screen().map(CicsTerminalScreen::conversational);
     }
 
     private CompletionPlan planCompletion(

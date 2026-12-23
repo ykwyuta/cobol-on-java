@@ -336,13 +336,13 @@ class JclTest {
     }
 
     @Test
-    @DisplayName("装置の指定は受けて使わず、レコードの記述の指定は未対応である (FR-131)")
-    void unitIsAcceptedAndRecordFormatIsNot() {
-        assertTrue(diagnostics(
+    @DisplayName("装置の指定は受けて使わず、レコードの記述は受ける (FR-131)")
+    void unitAndRecordFormatAreAccepted() {
+        assertEquals(dev.cobolonjava.runtime.file.RecordFormat.FIXED, job(
                 "//PAYROLL  JOB  (ACCT)",
                 "//A        EXEC PGM=P",
-                "//OUT      DD   DSN=X,UNIT=SYSDA,RECFM=FB,SPACE=(TRK,(1,1))")
-                .contains("RECFM is not supported yet"));
+                "//OUT      DD   DSN=X,UNIT=SYSDA,RECFM=FB,SPACE=(TRK,(1,1))").steps().get(0).dd().get(0)
+                .dcb().format());
         assertEquals("X", ((DdTarget.DataSet) job(
                 "//PAYROLL  JOB  (ACCT)",
                 "//A        EXEC PGM=P",
@@ -378,7 +378,7 @@ class JclTest {
     @DisplayName("行き先のない DD は誤りである (FR-133)")
     void aDdNeedsATarget() {
         assertTrue(diagnostics("//J JOB", "//A EXEC PGM=P", "//X DD DCB=BLKSIZE")
-                .contains("DCB is not supported yet"));
+                .contains("DCB is not valid: BLKSIZE"));
     }
 
     @Test

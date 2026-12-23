@@ -53,6 +53,20 @@ public final class Preprocessor {
         return new Preprocessor(resolver, reader, values);
     }
 
+    /** 解決したコピー句の原文を、ファイル名ごとに控える構成を返す。 */
+    public Preprocessor recording(Map<String, String> texts) {
+        return new Preprocessor((name, library) -> {
+            Optional<CopyBook> book = resolver.resolve(name, library);
+            book.ifPresent(found -> texts.put(found.fileName(), found.text()));
+            return book;
+        }, reader, parameters);
+    }
+
+    /** このソースを読むときの参照形式。 */
+    public SourceFormat formatOf(String source) {
+        return readerFor(ProcessStatement.scan(source).options()).format();
+    }
+
     /** コピー句を持たない構成。{@code COPY} が現れたら誤りになる。 */
     public static Preprocessor withoutCopybooks() {
         return new Preprocessor((name, library) -> Optional.empty(), FixedFormatReader.standard());

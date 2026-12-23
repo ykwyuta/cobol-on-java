@@ -4,12 +4,31 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Java ソースを直接生成する言語で共用する。 */
 public final class JavaSource {
 
     private JavaSource() {
+    }
+
+    /**
+     * クラスを Java へ戻し、元の言語の情報を添える。
+     *
+     * @param notes キーはクラス名。無いクラスは逆コンパイルしたままになる
+     * @return クラス名と Java ソース
+     */
+    public static Map<String, String> decompile(Map<String, byte[]> classes,
+                                                Map<String, SourceNotes> notes) throws IOException {
+        Map<String, String> sources = new LinkedHashMap<>();
+        JavaDecompiler.decompile(classes).forEach((path, java) -> {
+            String name = path.replace('/', '.');
+            SourceNotes note = notes.get(name);
+            sources.put(name, note == null ? java : JavaAnnotator.annotate(java, note));
+        });
+        return sources;
     }
 
     public static void write(Path root, String className, String source) throws IOException {

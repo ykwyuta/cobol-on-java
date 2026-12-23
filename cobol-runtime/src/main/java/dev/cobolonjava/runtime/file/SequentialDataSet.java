@@ -227,7 +227,10 @@ public final class SequentialDataSet implements DataSet {
             return refused;
         }
         boolean missing = !Files.isReadable(path);
-        if (!missing && requested != OpenMode.OUTPUT && conflictsWithDeclaration()) {
+        // 置かれているものを書き直す OUTPUT では、これまでどおり見ない。DD の記述だけがあるときは、
+        // その記述と宣言が食い違えばホストと同じく開けない (暫定判断 P-206)
+        if ((requested == OpenMode.OUTPUT ? DataSetAttributes.describedOnly(path) : !missing)
+                && conflictsWithDeclaration()) {
             return FileStatus.ATTRIBUTE_CONFLICT;
         }
         damagedAt = -1;

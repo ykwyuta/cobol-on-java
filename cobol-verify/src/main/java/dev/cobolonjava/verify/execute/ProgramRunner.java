@@ -56,7 +56,7 @@ public final class ProgramRunner {
     private final long limitSeconds;
 
     public ProgramRunner(CobolCompiler compiler, long limitSeconds) {
-        this.compiler = compiler;
+        this.compiler = JavaRoundTrip.prepare(compiler);
         this.limitSeconds = limitSeconds;
     }
 
@@ -148,7 +148,7 @@ public final class ProgramRunner {
             Generated loader = new Generated();
             Class<?> found = null;
             for (CobolCompiler.Result result : compiled) {
-                for (CobolCompiler.Compiled program : result.programs()) {
+                for (CobolCompiler.Compiled program : JavaRoundTrip.apply(result.programs())) {
                     Class<?> type = loader.define(program.className(), program.classFile());
                     if (found == null) {
                         // 最初の部品の 1 本目が主プログラムである

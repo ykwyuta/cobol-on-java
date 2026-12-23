@@ -1,5 +1,6 @@
 package dev.cobolonjava.job.jcl;
 
+import dev.cobolonjava.job.DcbAttributes;
 import dev.cobolonjava.job.DdAssignment;
 import dev.cobolonjava.job.DdTarget;
 import dev.cobolonjava.job.Disposition;
@@ -9,6 +10,7 @@ import dev.cobolonjava.job.Step;
 import dev.cobolonjava.job.GenerationDataGroup;
 import dev.cobolonjava.job.StepCondition;
 import dev.cobolonjava.runtime.file.PartitionedDataSet;
+import dev.cobolonjava.runtime.file.RecordFormat;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -231,6 +233,13 @@ public final class Jcl {
 
         /** {@code *.DD}、{@code *.ステップ.DD}、{@code *.ステップ.手続きのステップ.DD} が指す行き先。 */
         private DdTarget referred(JclCard card, String reference) {
+            DdAssignment assignment = earlier(card, reference);
+            return assignment == null ? null : assignment.target() instanceof DdTarget.Concatenation parts
+                    ? parts.parts().get(0) : assignment.target();
+        }
+
+        /** {@code *.DD} か {@code *.ステップ.DD} が指す、前にある DD。 */
+        private DdAssignment earlier(JclCard card, String reference) {
             String text = reference.substring(2).toUpperCase(Locale.ROOT);
             int dot = text.lastIndexOf('.');
             String ddName = text.substring(dot + 1);
@@ -242,8 +251,7 @@ public final class Jcl {
             }
             for (DdAssignment assignment : found) {
                 if (assignment.name().equals(ddName)) {
-                    return assignment.target() instanceof DdTarget.Concatenation parts
-                            ? parts.parts().get(0) : assignment.target();
+                    return assignment;
                 }
             }
             report(card, "the reference does not name an earlier DD: " + reference);
@@ -380,12 +388,17 @@ public final class Jcl {
             }
             if (card.name() == null) {
                 // 名前欄の空いた DD は、直前の DD への連結である
+                if (!allocation.dcb().isEmpty() || !dd.isEmpty() && !dd.get(dd.size() - 1).dcb().isEmpty()) {
+                    // 連結の段ごとに記述を持つ形が無い。黙って捨てると切れ目が変わる
+                    report(card, "RECFM, LRECL and DCB are not supported yet on a concatenated DD");
+                    return;
+                }
                 concatenate(card, allocation.target());
                 return;
             }
             lastDd = card.name().toUpperCase(Locale.ROOT);
             dd.add(new DdAssignment(lastDd, allocation.target(), allocation.space(),
-                    allocation.directory(), allocation.secondary()));
+                    allocation.directory(), allocation.secondary(), allocation.dcb()));
         }
 
         /**
@@ -394,14 +407,113 @@ public final class Jcl {
          * @param directory ディレクトリブロックの数。書かなければ {@code 0}
          * @param secondary 二次割当を書いたか
          */
-        private record Allocation(DdTarget target, long space, int directory, boolean secondary) {
+        private record Allocation(DdTarget target, long space, int directory, boolean secondary,
+                                  DcbAttributes dcb) {
 
             Allocation(DdTarget target, long space) {
-                this(target, space, 0, false);
+                this(target, space, 0, false, DcbAttributes.NONE);
             }
+        }
 
-            Allocation(DdTarget target, long space, int directory) {
-                this(target, space, directory, false);
+        /** {@code DCB=} の副パラメータのうち、入出力の速さだけに効くもの。 */
+        private static final java.util.Set<String> BUFFERING = java.util.Set.of(
+                "BLKSIZE", "BUFNO", "BUFL", "BUFSIZE", "NCP", "OPTCD", "EROPT", "HIARCHY");
+
+        /**
+         * レコードの記述を 1 つ読む (暫定判断 P-206)。{@code DCB=} の中と、{@code DD} に直に書いた形の
+         * 両方で使う。{@code DSORG} は区分かどうかの照合にだけ使うので、読んだ語を返す。
+         */
+        private DcbAttributes describedBy(JclCard card, String key, String value, DcbAttributes before) {
+            switch (key) {
+                case "RECFM" -> {
+                    String text = value.trim().toUpperCase(Locale.ROOT);
+                    if (text.equals("U")) {
+                        // ロードモジュールのライブラリである。レコードの切れ目を持たない
+                        undefinedFormat = true;
+                        return before;
+                    }
+                    if (!text.matches("F(B?S?|S?B?)[AM]?|VB?[AM]?")) {
+                        report(card, "RECFM=" + text + " is not supported yet");
+                        return before;
+                    }
+                    return new DcbAttributes(text.startsWith("F") ? RecordFormat.FIXED
+                            : RecordFormat.VARIABLE, before.length(), before.model());
+                }
+                case "LRECL" -> {
+                    int length = value.trim().matches("\\d{1,5}") ? Integer.parseInt(value.trim()) : -1;
+                    if (length < 0 || length > 32760) {
+                        report(card, "LRECL must be 1 to 32760: " + value);
+                        return before;
+                    }
+                    // LRECL=0 は書かないのと同じである
+                    return new DcbAttributes(before.format(), length, before.model());
+                }
+                case "BLKSIZE" -> {
+                    if (!value.trim().matches("\\d{1,10}[KMG]?")) {
+                        report(card, "BLKSIZE must be a number: " + value);
+                    } else if (value.trim().matches("\\d+")) {
+                        blockSize = Long.parseLong(value.trim());
+                    }
+                }
+                case "DSORG" -> {
+                    String text = value.trim().toUpperCase(Locale.ROOT);
+                    if (!text.equals("PS") && !text.equals("PO")) {
+                        report(card, "DSORG=" + text + " is not supported yet");
+                    }
+                    partitionedOrganization = text.equals("PO");
+                }
+                default -> {
+                    if (!BUFFERING.contains(key)) {
+                        report(card, "DCB does not support: " + key);
+                    }
+                }
+            }
+            return before;
+        }
+
+        /** いま読んでいる DD の、記述のうち照合にだけ使うもの。 */
+        private boolean undefinedFormat;
+        private boolean partitionedOrganization;
+        private long blockSize;
+
+        /** {@code DCB=(...)}。先頭に、写す元のデータセット名か {@code *.DD} を書ける。 */
+        private DcbAttributes dcbOf(JclCard card, String value) {
+            DcbAttributes written = DcbAttributes.NONE;
+            DcbAttributes copied = DcbAttributes.NONE;
+            List<String> parts = JclOperands.split(JclOperands.unwrap(value));
+            for (int i = 0; i < parts.size(); i++) {
+                String part = parts.get(i).trim();
+                if (part.contains("=")) {
+                    written = describedBy(card, JclOperands.key(part).toUpperCase(Locale.ROOT),
+                            JclOperands.value(part), written);
+                } else if (i == 0 && part.startsWith("*.")) {
+                    DdAssignment earlier = earlier(card, part);
+                    copied = earlier == null ? copied : earlier.dcb();
+                } else if (i == 0 && part.matches("[A-Za-z@#$][A-Za-z0-9@#$.-]{0,43}")
+                        && !BUFFERING.contains(part.toUpperCase(Locale.ROOT))) {
+                    copied = new DcbAttributes(null, 0, part.toUpperCase(Locale.ROOT));
+                } else {
+                    report(card, "DCB is not valid: " + part);
+                }
+            }
+            return written.orElse(copied);
+        }
+
+        /** 記述どうしの食い違い。ホストでは開くときに S013 になるものを、読む段で言う。 */
+        private void checkDescription(JclCard card, DcbAttributes dcb, boolean partitioned) {
+            if (undefinedFormat && !partitioned) {
+                report(card, "RECFM=U is supported only for a library of load modules");
+            }
+            if (partitionedOrganization && !partitioned) {
+                report(card, "DSORG=PO needs a member or directory blocks in SPACE=");
+            }
+            boolean fixed = dcb.format() == RecordFormat.FIXED;
+            if (dcb.length() > 0 && dcb.length() < 5 && dcb.format() != null && !fixed) {
+                report(card, "LRECL of a variable data set includes the 4-byte record descriptor word: "
+                        + dcb.length());
+            }
+            if (fixed && blockSize > 0 && dcb.length() > 0 && blockSize % dcb.length() != 0) {
+                report(card, "BLKSIZE must be a multiple of LRECL: " + blockSize + ", " + dcb.length());
             }
         }
 
@@ -440,6 +552,11 @@ public final class Jcl {
             int directory = 0;
             boolean secondary = false;
             String serial = null;
+            DcbAttributes dcb = DcbAttributes.NONE;
+            DcbAttributes direct = DcbAttributes.NONE;
+            undefinedFormat = false;
+            partitionedOrganization = false;
+            blockSize = 0;
             for (String operand : JclOperands.split(operands)) {
                 String key = JclOperands.key(operand).toUpperCase(Locale.ROOT);
                 String value = JclOperands.value(operand);
@@ -460,13 +577,16 @@ public final class Jcl {
                     case "UNIT" -> {
                     }
                     case "DDNAME" -> special = new DdTarget.Temporary(LATER + value.trim().toUpperCase(Locale.ROOT));
-                    // 記述の指定は、ファイルとして持つこの実装では効かない
-                    case "LRECL", "RECFM", "BLKSIZE", "DCB" ->
-                            report(card, key + " is not supported yet");
+                    case "LRECL", "RECFM", "BLKSIZE", "DSORG" ->
+                            direct = describedBy(card, key, value, direct);
+                    case "DCB" -> dcb = dcbOf(card, value);
                     default -> report(card, "DD does not support: " + key);
                 }
             }
+            // DD に直に書いたものが DCB= の中より先である
+            dcb = direct.orElse(dcb);
             if (special != null) {
+                // 印刷と DUMMY はレコードの切れ目を残さない
                 return new Allocation(special, DdAssignment.UNLIMITED);
             }
             if (name == null) {
@@ -475,28 +595,33 @@ public final class Jcl {
             }
             if (name.startsWith("*.")) {
                 DdTarget target = referred(card, name);
+                checkDescription(card, dcb, directory > 0
+                        || target instanceof DdTarget.DataSet set && set.partitioned()
+                        || target instanceof DdTarget.Temporary held && held.name().endsWith(")"));
                 return target == null ? null
-                        : new Allocation(withDisposition(target, disposition), space, directory, secondary);
+                        : new Allocation(withDisposition(target, disposition), space, directory, secondary, dcb);
             }
             // 先頭が & のものは一時データセットである。シンボリックの展開を抜けた
             // あとなので、ここまで残っている & は名前の一部である
+            String qualifier = qualifierOf(name);
+            boolean generation = qualifier != null && GenerationDataGroup.relative(qualifier);
+            checkDescription(card, dcb, directory > 0 || qualifier != null && !generation);
             if (name.startsWith("&")) {
                 return new Allocation(new DdTarget.Temporary(name.substring(1), disposition),
-                        space, directory, secondary);
+                        space, directory, secondary, dcb);
             }
             // 括弧の中が相対世代なら、これはメンバではなく世代データグループである
-            String qualifier = qualifierOf(name);
-            if (qualifier != null && GenerationDataGroup.relative(qualifier)) {
+            if (generation) {
                 return new Allocation(new DdTarget.DataSet(libraryOf(name), null, serial,
                         disposition, Integer.valueOf(Integer.parseInt(qualifier))),
-                        space, directory, secondary);
+                        space, directory, secondary, dcb);
             }
             String member = memberOf(card, name);
             if (member != null && member.isEmpty()) {
                 return null;
             }
             return new Allocation(new DdTarget.DataSet(libraryOf(name), member, serial,
-                    disposition), space, directory, secondary);
+                    disposition), space, directory, secondary, dcb);
         }
 
         /**
@@ -672,8 +797,7 @@ public final class Jcl {
                 return;
             }
             if (program != null) {
-                dd.replaceAll(assignment -> new DdAssignment(assignment.name(), settled(assignment.target()),
-                        assignment.space(), assignment.directoryBlocks(), assignment.secondary()));
+                dd.replaceAll(assignment -> assignment.withTarget(settled(assignment.target())));
                 if (dd.stream().noneMatch(assignment -> assignment.name().equals("STEPLIB"))) {
                     dd.addAll(jobLibrary);
                 }

@@ -270,8 +270,16 @@ public final class Idcams extends UtilityProgram {
         String cluster = DataSetAttributes.read(to).cluster();
         if (cluster.isEmpty() && parameter(statement, "SKIP") == null
                 && parameter(statement, "COUNT") == null) {
+            DataSetAttributes supplied = DataSetAttributes.read(from);
+            if (!Records.alike(supplied, Records.target(to, supplied))) {
+                List<byte[]> all = Records.split(bytes, supplied);
+                if (fitted(context, to, all, supplied)) {
+                    print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + all.size());
+                }
+                return;
+            }
             writeSound(context, to, bytes);
-            DataSetAttributes.read(from).write(to);
+            supplied.write(to);
             print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + records(from, bytes));
             return;
         }
@@ -308,6 +316,10 @@ public final class Idcams extends UtilityProgram {
             List<byte[]> held = new ArrayList<>(Records.split(readSound(context, to), attributes));
             held.addAll(records);
             write(context, to, held, attributes);
+        } else if (!Records.alike(attributes, Records.target(to, attributes))) {
+            if (!fitted(context, to, records, attributes)) {
+                return;
+            }
         } else {
             write(context, to, records, attributes);
         }
@@ -316,6 +328,29 @@ public final class Idcams extends UtilityProgram {
             fail(8);
         }
         print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + (records.size() - refused));
+    }
+
+    /**
+     * DD の記述に合わせて書く。固定長より短いレコードは 2 進ゼロで埋め、長ければ断る (暫定判断 P-206)。
+     *
+     * @return 書いたか
+     */
+    private boolean fitted(ProgramContext context, Path to, List<byte[]> records, DataSetAttributes supplied) {
+        DataSetAttributes target = Records.target(to, supplied);
+        int longest = supplied.format() == RecordFormat.FIXED ? supplied.recordLength()
+                : records.stream().mapToInt(each -> each.length).max().orElse(0);
+        if (target.format() == RecordFormat.FIXED && longest > target.recordLength()) {
+            print(context, "IDC3302I ACTION ERROR: RECORD LENGTH " + longest
+                    + " IS GREATER THAN " + target.recordLength());
+            fail(12);
+            return false;
+        }
+        // 改行で切った行は、もとは空白で埋まった 80 バイトのカードである
+        byte fill = supplied.format() == RecordFormat.LINE ? context.codePage().space() : (byte) 0;
+        Records.Framed framed = Records.fitted(to, records, supplied, target, fill);
+        writeSound(context, to, framed.bytes());
+        framed.attributes().write(to);
+        return true;
     }
 
     private static void write(ProgramContext context, Path to, List<byte[]> records,

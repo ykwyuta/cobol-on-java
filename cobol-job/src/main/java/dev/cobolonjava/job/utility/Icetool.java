@@ -1067,11 +1067,20 @@ public final class Icetool extends UtilityProgram {
     /** 書き先へ同じものを配る。 */
     private static void put(ProgramContext context, List<Path> to, List<byte[]> records,
                             DataSetAttributes attributes, boolean reformatted) {
-        Records.Framed framed = Records.join(records, attributes, context.codePage(), reformatted);
+        Records.Framed joined = Records.join(records, attributes, context.codePage(), reformatted);
         for (Path path : to) {
-            writeSound(context, path, framed.bytes());
-            framed.attributes().write(path);
+            store(context, path, joined);
         }
+    }
+
+    /** 1 つの書き先へ書く。DD の記述があれば、それに合わせる。 */
+    private static void store(ProgramContext context, Path path, Records.Framed joined) {
+        DataSetAttributes target = Records.target(path, joined.attributes());
+        Records.Framed framed = Records.alike(joined.attributes(), target) ? joined
+                : Records.fitted(path, Records.split(joined.bytes(), joined.attributes()), joined.attributes(),
+                        target, context.codePage().space());
+        writeSound(context, path, framed.bytes());
+        framed.attributes().write(path);
     }
 
     // ---- 制御文の読み取り ----
@@ -1314,8 +1323,7 @@ public final class Icetool extends UtilityProgram {
     }
 
     private static void copyBytes(ProgramContext context, Path from, Path to) {
-        writeSound(context, to, readSound(context, from));
-        DataSetAttributes.read(from).write(to);
+        store(context, to, new Records.Framed(readSound(context, from), DataSetAttributes.read(from)));
     }
 
     private void fail(int code) {

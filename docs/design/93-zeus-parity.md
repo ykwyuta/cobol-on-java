@@ -27,8 +27,6 @@
 | ラベルの無い `HANDLE AID(PF1)` と `ANYKEY` | `PF1` も `ANYKEY` へ移る | `PF1` は移らない | P-201。IBM の命令の頁の例に合わせた |
 | `RESUME NO` の LOAD を空でない表へ流したとき | 入れる | 復帰コード 8 | P-205 |
 | `DSNUTILB` の LOAD の知らない指定 | 読み飛ばす | 復帰コード 8 で断る | P-205 |
-| `RECFM` / `LRECL` / `DCB` など、DD のレコードの記述 | 読む | 断る | P-046。ファイルの属性はプログラムの宣言とサイドカーで決める |
-| 端末制御の `SEND FROM` / `RECEIVE INTO` (map を使わない形) | 持つ | 持たない | 設計 79 |
 
 ## 2026-12-23 に入れたもの
 
@@ -43,6 +41,8 @@ Zeus だけが持っていた次の機能を足した。
 | `GET CONTAINER` の `SET` / `NODATA`、`PUT CONTAINER APPEND`、`HANDLE AID`、BMS の option | P-201 |
 | `IGYCRCTL`、`IBMZPLI`、`ASMA90`、`IEWL` のステップ | P-204、設計 90 |
 | `DSNTEP2` / `DSNTEP4` / `DSNTIAD` / `DSNTIAUL` / `DSNUTILB` | P-205、設計 90 |
+| `RECFM` / `LRECL` / `BLKSIZE` / `DSORG` / `DCB` | P-206、設計 90 |
+| map を使わない `SEND` / `RECEIVE` | P-207、設計 79 §8.6 |
 
 ## 解消条件
 

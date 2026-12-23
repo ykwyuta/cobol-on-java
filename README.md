@@ -140,10 +140,9 @@ java -cp out:<classpath> cobol.generated.HELLO
 
 `--emit-java` を指定すると、`-d` の下に UTF-8 の Java ソースを生成する。
 COBOL・PL/I・HLASM の CLI クラスパスには `cobol-java-source` を含める。
-COBOL は対応する `IF`、`PERFORM`、`MOVE`、`DISPLAY` などを意味解析済みの手続きから
-直接出力する。対応範囲外のプログラムの Java 出力には Vineflower を使う。
-生成した COBOL の Java では、段落名をメソッドと分岐先に、データ項目名を記憶域の
-オフセットと長さの定数に使う。
+COBOL は、クラスを Vineflower で Java に戻し、原文の情報を書き戻す。文・段落・データ項目の
+原文と注釈 (コピー句の中も含む) が対応する Java の直前に付き、段落名、項目名、`PICTURE`、
+定数の中身が Java の名前になる。原文の注釈がそのまま入るので、配るときは中身を確かめること。
 PL/I は展開済みの原文をテキストブロックに保持し、HLASM は入口変位・再配置・外部参照を
 名前付きの定数と型付きの表にして、Java を直接生成する。
 JCL の `-p` で指定した目録手続きは生成時に展開される。

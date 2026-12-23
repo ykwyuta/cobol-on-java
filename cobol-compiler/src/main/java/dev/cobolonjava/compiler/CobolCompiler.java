@@ -1,6 +1,6 @@
 package dev.cobolonjava.compiler;
 
-import dev.cobolonjava.compiler.codegen.CobolJavaSource;
+import dev.cobolonjava.compiler.codegen.CobolJavaNames;
 import dev.cobolonjava.compiler.codegen.ProgramGenerator;
 import dev.cobolonjava.compiler.parser.CobolParser;
 import dev.cobolonjava.compiler.parser.CobolParsing;
@@ -16,6 +16,7 @@ import dev.cobolonjava.compiler.semantic.Statement;
 import dev.cobolonjava.compiler.source.CompilerOptions;
 import dev.cobolonjava.compiler.source.CopyBookResolver;
 import dev.cobolonjava.compiler.source.Preprocessor;
+import dev.cobolonjava.compiler.source.SourceFormat;
 import dev.cobolonjava.runtime.interop.ProgramId;
 import dev.cobolonjava.runtime.interop.ProgramParameter;
 import dev.cobolonjava.runtime.interop.ProgramSignature;
@@ -23,6 +24,7 @@ import dev.cobolonjava.runtime.procedure.ProcedureDescriptor;
 import dev.cobolonjava.runtime.procedure.ProcedureId;
 import dev.cobolonjava.runtime.procedure.ProcedureKind;
 import dev.cobolonjava.runtime.procedure.ProcedureManifest;
+import dev.cobolonjava.source.SourceNotes;
 import java.lang.reflect.RecordComponent;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -72,6 +74,11 @@ public final class CobolCompiler {
      */
     public CobolCompiler withOptions(CompilerOptions values) {
         return new CobolCompiler(preprocessor, values, forJavaSource);
+    }
+
+    /** Java へ戻すための名前と原文を載せた、中間クラスを作る構成を返す (設計 92)。 */
+    public CobolCompiler forJavaSource() {
+        return new CobolCompiler(preprocessor, options, true);
     }
 
     /** コピー句を持たない構成。 */
@@ -142,7 +149,7 @@ public final class CobolCompiler {
      */
     public record Compiled(String className, byte[] classFile, DataLayout layout,
                            ProgramSignature programSignature,
-                           ProcedureManifest procedureManifest, String javaSource) {
+                           ProcedureManifest procedureManifest, SourceNotes sourceNotes) {
 
         public Compiled(String className, byte[] classFile, DataLayout layout,
                         ProgramSignature programSignature, ProcedureManifest procedureManifest) {
@@ -232,7 +239,13 @@ public final class CobolCompiler {
         if (Diagnostic.blocking(optionDiagnostics)) {
             return failed(null, optionDiagnostics);
         }
-        CobolParsing.Result parsed = CobolParsing.parse(preprocessor, fileName, source);
+        // Java へ戻すときは、コピー句も書かれたとおりの行を添える (設計 92)
+        Map<String, String> texts = new LinkedHashMap<>();
+        Preprocessor reading = forJavaSource ? preprocessor.recording(texts) : preprocessor;
+        CobolParsing.Result parsed = CobolParsing.parse(reading, fileName, source);
+        texts.put(fileName, source);
+        CobolJavaNames.Sources sources = forJavaSource ? new CobolJavaNames.Sources(texts,
+                preprocessor.formatOf(source) == SourceFormat.FIXED) : null;
         if (!parsed.succeeded()) {
             return failed(null, parsed.diagnostics());
         }
@@ -254,7 +267,8 @@ public final class CobolCompiler {
         Map<String, List<ProcedureBuilder.GlobalDeclarative>> globals = new LinkedHashMap<>();
         int at = 0;
         for (CobolParser.ProgramUnitContext unit : parsed.tree().programUnit()) {
-            Result one = compile(unit, fileName, effective, inherited.get(at++), globals);
+            Result one = compile(unit, fileName, effective, inherited.get(at++), globals,
+                    sources);
             if (!one.succeeded()) {
                 return one;
             }
@@ -634,7 +648,8 @@ public final class CobolCompiler {
     /** プログラム 1 本を翻訳する。 */
     private Result compile(CobolParser.ProgramUnitContext program, String fileName,
                            CompilerOptions effective, Inherited inherited,
-                           Map<String, List<ProcedureBuilder.GlobalDeclarative>> globals) {
+                           Map<String, List<ProcedureBuilder.GlobalDeclarative>> globals,
+                           CobolJavaNames.Sources sources) {
         // 告げるだけの診断は段をまたいで積む。止めるものが出たところで打ち切る
         List<Diagnostic> warnings = new ArrayList<>();
 
@@ -701,18 +716,14 @@ public final class CobolCompiler {
         ProcedureManifest manifest = procedureManifest(programNameOf(program), procedure);
         ProgramGenerator.Result generated = ProgramGenerator.generate(
                 programNameOf(program), fileName, procedure, image, data.layout(),
-                effective, specialNames, visible, signature, manifest, forJavaSource);
+                effective, specialNames, visible, signature, manifest, sources);
         if (!generated.succeeded()) {
             return failed(data.layout(), generated.diagnostics());
         }
         warnings.addAll(generated.diagnostics());
-        String java = forJavaSource && inherited.ancestors().isEmpty()
-                ? CobolJavaSource.generate(programNameOf(program), generated.className(), procedure,
-                        data.layout(), image, specialNames, effective, manifest).orElse(null)
-                : null;
         List<Compiled> classes = new ArrayList<>();
         classes.add(new Compiled(generated.className(), generated.classFile(), data.layout(),
-                signature, manifest, java));
+                signature, manifest, generated.sourceNotes()));
         for (ProcedureBuilder.Entry entry : procedure.entries()) {
             // 副入口の名前で引けるクラス。本体へつなぐだけで、署名も手続き情報も持たない
             classes.add(new Compiled(ProgramGenerator.classNameOf(entry.name()),

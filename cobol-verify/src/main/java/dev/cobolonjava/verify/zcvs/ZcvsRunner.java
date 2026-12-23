@@ -1,6 +1,7 @@
 package dev.cobolonjava.verify.zcvs;
 
 import dev.cobolonjava.compiler.CobolCompiler;
+import dev.cobolonjava.verify.execute.JavaRoundTrip;
 import dev.cobolonjava.compiler.source.CompilerOptions;
 import dev.cobolonjava.compiler.source.CopyBookResolver;
 import dev.cobolonjava.compiler.source.DirectoryCopyBookResolver;
@@ -277,14 +278,15 @@ public final class ZcvsRunner {
             options = options.merge(new CompilerOptions(
                     Map.of("CODEPAGE", String.valueOf(entry.ccsid()))));
         }
-        CobolCompiler compiler = new CobolCompiler(Preprocessor.with(resolver), options);
+        CobolCompiler compiler = JavaRoundTrip.prepare(
+                new CobolCompiler(Preprocessor.with(resolver), options));
         CobolCompiler.Result compiled = compiler.compile(name, text);
         if (!compiled.succeeded()) {
             return compiled.diagnostics().stream().filter(d -> !d.isWarning()).findFirst()
                     .map(Object::toString).orElse("(no diagnostic)");
         }
         List<Generatable> classes = new ArrayList<>();
-        for (CobolCompiler.Compiled part : compiled.programs()) {
+        for (CobolCompiler.Compiled part : JavaRoundTrip.apply(compiled.programs())) {
             classes.add(new Generatable(part.className(), part.classFile()));
         }
         return classes;

@@ -58,7 +58,8 @@ public record BmsScreenView(
     /**
      * 画面上の field 1 つの表示。
      *
-     * @param parameterName 入力 field なら送信に使う名前 ({@code bms.NAME.occurrence})、出力だけなら null
+     * @param parameterName 入力 field なら送信に使う名前 ({@code bms.NAME.occurrence}、行をまたぐ field では
+     *                      後ろに先頭からの桁)、出力だけなら null
      * @param row           データの先頭の行
      * @param column        データの先頭の桁 (属性 byte の次の桁)
      * @param text          表示する文字。DRK の入力 field では空、DRK の出力 field では長さぶんの空白であり、

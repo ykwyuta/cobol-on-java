@@ -29,6 +29,7 @@ final class JavaDecompiler {
                 IFernflowerPreferences.REMOVE_SYNTHETIC, "0",
                 IFernflowerPreferences.DECOMPILE_PREVIEW, "0",
                 IFernflowerPreferences.USE_METHOD_PARAMETERS, "1",
+                IFernflowerPreferences.INDENT_STRING, "    ",
                 IFernflowerPreferences.THREADS, "1"), errors);
         try {
             decompiler.addSource(source);

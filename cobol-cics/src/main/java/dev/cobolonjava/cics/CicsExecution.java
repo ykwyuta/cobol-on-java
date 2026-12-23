@@ -108,6 +108,27 @@ public final class CicsExecution {
         return Optional.ofNullable(terminalScreen);
     }
 
+    /** NOTRUNCATE の RECEIVE が渡しきれなかった残り。 */
+    private byte[] terminalData;
+    private boolean terminalInputRead;
+
+    synchronized Optional<byte[]> takeTerminalData() {
+        Optional<byte[]> held = Optional.ofNullable(terminalData);
+        terminalData = null;
+        return held;
+    }
+
+    synchronized void holdTerminalData(byte[] rest) {
+        terminalData = rest;
+    }
+
+    /** 要求が運んだ入力を、map を使わない RECEIVE が初めて読むなら true。 */
+    synchronized boolean claimTerminalInput() {
+        boolean first = !terminalInputRead;
+        terminalInputRead = true;
+        return first;
+    }
+
     synchronized void showScreen(CicsTerminalScreen screen) {
         terminalScreen = Objects.requireNonNull(screen, "screen");
     }

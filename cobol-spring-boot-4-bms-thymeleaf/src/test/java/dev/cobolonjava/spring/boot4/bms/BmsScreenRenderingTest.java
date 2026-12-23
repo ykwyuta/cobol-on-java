@@ -174,12 +174,20 @@ class BmsScreenRenderingTest {
     }
 
     @Test
-    @DisplayName("画面端をまたぐfieldは位置をずらして描かず断る")
-    void rejectsFieldsWrappingPastTheEdge() {
+    @DisplayName("画面端をまたぐfieldは行ごとの区切りに分け、送信の名前に先頭からの桁を付ける")
+    void splitsFieldsWrappingPastTheEdge() {
         String wrapping = BMS.replace("POS=(23,1),LENGTH=20", "POS=(23,70),LENGTH=20");
-        assertThatThrownBy(() -> new BmsScreenViewFactory().create(snapshot(wrapping)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("wraps past the screen edge");
+        BmsScreenView view = new BmsScreenViewFactory().create(snapshot(wrapping));
+        assertThat(view.segments().stream().filter(segment -> segment.row() >= 23)
+                .map(segment -> segment.row() + "," + segment.column() + "," + segment.length() + "," + segment.text()))
+                .contains("23,71,10,HELLO     ", "24,1,10,          ");
+
+        BmsScreenSnapshot blank = dev.cobolonjava.cics.bms.Terminal3270Stream.ofText("", true, false);
+        BmsScreenView whole = new BmsScreenViewFactory().create(blank);
+        assertThat(whole.segments()).hasSize(24);
+        assertThat(whole.segments().get(2).parameterName()).isEqualTo("bms.@@.1.160");
+        assertThat(new BmsTerminalInputBinder().bind("ENTER", "163", Map.of("bms.@@.1.160", "ABC")).fields())
+                .containsExactly(new dev.cobolonjava.cics.bms.BmsTerminalInput.FieldInput("@@", 1, "ABC", 160));
     }
 
     @Test
