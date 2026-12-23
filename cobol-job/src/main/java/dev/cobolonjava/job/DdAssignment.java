@@ -9,9 +9,20 @@ package dev.cobolonjava.job;
  * @param directoryBlocks  ディレクトリブロックの数。{@code 0} なら区分データセットではない
  * @param secondary        二次割当を書いたか。使い切ったときの異常終了コードが変わる
  *                         (無ければ SD37、あれば順編成は SB37、区分は SE37。暫定判断 P-052)
+ * @param dcb              レコードの記述。書かなければ {@link DcbAttributes#NONE}
  */
 public record DdAssignment(String name, DdTarget target, long space, int directoryBlocks,
-                           boolean secondary) {
+                           boolean secondary, DcbAttributes dcb) {
+
+    /** レコードの記述を言わない割当。 */
+    public DdAssignment(String name, DdTarget target, long space, int directoryBlocks, boolean secondary) {
+        this(name, target, space, directoryBlocks, secondary, DcbAttributes.NONE);
+    }
+
+    /** 行き先だけを差し替える。 */
+    public DdAssignment withTarget(DdTarget value) {
+        return new DdAssignment(name, value, space, directoryBlocks, secondary, dcb);
+    }
 
     /** 二次割当を言わない割当。 */
     public DdAssignment(String name, DdTarget target, long space, int directoryBlocks) {

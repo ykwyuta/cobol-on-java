@@ -156,10 +156,100 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
         return readRaw(data, standard()).cluster();
     }
 
+    /** ライブラリの覚え書きに持つ、これから作るメンバの様式と長さ。 */
+    private static final String MEMBER_FORMAT = "member-recfm=";
+    private static final String MEMBER_LENGTH = "member-lrecl=";
+    /** {@code DD} が言った記述であり、まだ誰も書いていないという印。 */
+    private static final String DESCRIBED = "described=dd";
+
+    /**
+     * {@code DD} の {@code RECFM} / {@code LRECL} を残す (設計 90、暫定判断 P-206)。
+     *
+     * <p>片方だけ書いてあれば、書いてあるほうだけを残す。残りはホストと同じく、開いたプログラムの
+     * 宣言が決める。ライブラリなら、これから作るメンバの記述になる。
+     *
+     * @param format 書いていなければ {@code null}
+     * @param length 書いていなければ {@code 0}。可変長では RDW を除いた長さ
+     */
+    public static void describe(Path data, RecordFormat format, int length) {
+        boolean library = Files.isDirectory(data);
+        List<String> lines = new ArrayList<>(library ? linesOf(data) : List.of());
+        if (format != null) {
+            lines.add((library ? MEMBER_FORMAT : "recfm=") + spelled(format));
+        }
+        if (length > 0) {
+            lines.add((library ? MEMBER_LENGTH : "lrecl=") + length);
+        }
+        if (!library) {
+            lines.add(DESCRIBED);
+        }
+        try {
+            Files.write(sidecarOf(data), lines, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot write " + sidecarOf(data), e);
+        }
+    }
+
+    /**
+     * レコードの記述があるか。覚え書きそのものか、メンバならライブラリの記述である。
+     */
+    public static boolean hasDescription(Path data) {
+        return Files.isDirectory(data)
+                ? linesOf(data).stream().anyMatch(DataSetAttributes::ofMembers)
+                : Files.isReadable(sidecarOf(pointedTo(data))) || !inherited(data).isEmpty();
+    }
+
+    /** {@code DD} の記述だけがあり、まだ誰も書いていないデータセットか。 */
+    public static boolean describedOnly(Path data) {
+        return Files.isReadable(sidecarOf(data)) ? linesOf(data).contains(DESCRIBED)
+                : !Files.exists(data) && !inherited(data).isEmpty();
+    }
+
+    /** これから作るメンバの記述。ライブラリが持っていなければ与えられた既定である。 */
+    public static DataSetAttributes ofMembers(Path library, DataSetAttributes fallback) {
+        DataSetAttributes attributes = fallback;
+        for (String line : linesOf(library)) {
+            if (ofMembers(line)) {
+                attributes = apply(attributes, line.substring("member-".length()));
+            }
+        }
+        return attributes;
+    }
+
+    private static boolean ofMembers(String line) {
+        return line.startsWith(MEMBER_FORMAT) || line.startsWith(MEMBER_LENGTH);
+    }
+
+    /** ライブラリから受け継ぐ記述。メンバでないか、ライブラリが持っていなければ空。 */
+    private static List<String> inherited(Path data) {
+        Path parent = data.getParent();
+        return parent == null || Files.isDirectory(data) ? List.of()
+                : linesOf(parent).stream().filter(DataSetAttributes::ofMembers).toList();
+    }
+
+    private static List<String> linesOf(Path data) {
+        Path sidecar = data.getFileName() == null ? null : sidecarOf(data);
+        try {
+            return sidecar != null && Files.isReadable(sidecar)
+                    ? Files.readAllLines(sidecar, StandardCharsets.UTF_8) : List.of();
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot read " + sidecar, e);
+        }
+    }
+
+    private static String spelled(RecordFormat format) {
+        return switch (format) {
+            case FIXED -> "F";
+            case VARIABLE -> "V";
+            case LINE -> "LINE";
+        };
+    }
+
     private static DataSetAttributes readRaw(Path data, DataSetAttributes fallback) {
         Path sidecar = sidecarOf(pointedTo(data));
         if (!Files.isReadable(sidecar)) {
-            return fallback;
+            return inherited(pointedTo(data)).isEmpty() ? fallback
+                    : ofMembers(pointedTo(data).getParent(), fallback);
         }
         DataSetAttributes attributes = fallback;
         try {
@@ -226,17 +316,16 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
      */
     public void write(Path data) {
         String kept = cluster.isEmpty() ? clusterOf(data) : cluster;
-        String text = "recfm=" + switch (format) {
-            case FIXED -> "F";
-            case VARIABLE -> "V";
-            case LINE -> "LINE";
-        } + System.lineSeparator()
+        String text = "recfm=" + spelled(format) + System.lineSeparator()
                 + "lrecl=" + recordLength + System.lineSeparator()
                 + "codepage=" + codePage.name() + System.lineSeparator()
                 + (emptySlots.isEmpty() ? "" : "empty=" + join(emptySlots) + System.lineSeparator())
                 + (directoryBlocks <= 0 ? ""
                         : "dirblks=" + directoryBlocks + System.lineSeparator())
-                + (kept.isEmpty() ? "" : "cluster=" + kept + System.lineSeparator());
+                + (kept.isEmpty() ? "" : "cluster=" + kept + System.lineSeparator())
+                + (Files.isDirectory(data) ? linesOf(data).stream().filter(DataSetAttributes::ofMembers)
+                        .map(line -> line + System.lineSeparator())
+                        .collect(java.util.stream.Collectors.joining()) : "");
         try {
             Files.writeString(sidecarOf(data), text, StandardCharsets.UTF_8);
         } catch (IOException e) {

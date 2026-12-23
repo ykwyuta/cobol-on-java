@@ -94,10 +94,7 @@ public final class Iebgener extends UtilityProgram {
         byte[] bytes = readSound(context, from);
         DataSetAttributes attributes = DataSetAttributes.read(from);
         if (statements.isEmpty()) {
-            writeSound(context, to, bytes);
-            attributes.write(to);
-            print(context, "IEB147I " + records(bytes, attributes) + " RECORDS COPIED");
-            context.setReturnCode(0);
+            copy(context, to, bytes, attributes);
             return;
         }
         List<byte[]> out;
@@ -105,10 +102,7 @@ public final class Iebgener extends UtilityProgram {
             List<Group> groups = groupsOf(statements, context.codePage());
             if (groups.isEmpty()) {
                 // GENERATE だけなら、組み直すものが無い。そのまま写す
-                writeSound(context, to, bytes);
-                attributes.write(to);
-                print(context, "IEB147I " + records(bytes, attributes) + " RECORDS COPIED");
-                context.setReturnCode(0);
+                copy(context, to, bytes, attributes);
                 return;
             }
             if (attributes.format() == RecordFormat.VARIABLE) {
@@ -122,10 +116,60 @@ public final class Iebgener extends UtilityProgram {
             return;
         }
         Records.Framed framed = Records.join(out, attributes, context.codePage(), true);
+        DataSetAttributes target = Records.target(to, framed.attributes());
+        if (!Records.alike(framed.attributes(), target)) {
+            if (target.format() != RecordFormat.FIXED || framed.attributes().recordLength() > target.recordLength()) {
+                conflict(context);
+                return;
+            }
+            framed = Records.fitted(to, out, framed.attributes(), target, context.codePage().space());
+        }
         writeSound(context, to, framed.bytes());
         framed.attributes().write(to);
         print(context, "IEB147I " + out.size() + " RECORDS COPIED");
         context.setReturnCode(0);
+    }
+
+    /**
+     * そのまま写す。SYSUT2 の DD に記述があれば、それに合うかを見る (暫定判断 P-206)。
+     *
+     * <p>固定長どうしで長さが違えば写せない。固定長から可変長へは、RDW を付けて写す。
+     */
+    private static void copy(ProgramContext context, Path to, byte[] bytes, DataSetAttributes attributes) {
+        DataSetAttributes target = Records.target(to, attributes);
+        Records.Framed framed = new Records.Framed(bytes, attributes);
+        if (!Records.alike(attributes, target)) {
+            List<byte[]> records = Records.split(bytes, attributes);
+            if (attributes.format() == RecordFormat.VARIABLE
+                    || target.format() == RecordFormat.FIXED && target.recordLength() != attributes.recordLength()) {
+                conflict(context);
+                return;
+            }
+            byte space = context.codePage().space();
+            if (target.format() == RecordFormat.VARIABLE) {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                for (byte[] record : records) {
+                    byte[] data = SortField.padded(record, attributes.recordLength(), space);
+                    out.write((data.length + 4) >>> 8);
+                    out.write(data.length + 4);
+                    out.write(0);
+                    out.write(0);
+                    out.writeBytes(data);
+                }
+                framed = new Records.Framed(out.toByteArray(), target);
+            } else {
+                framed = Records.fitted(to, records, attributes, target, space);
+            }
+        }
+        writeSound(context, to, framed.bytes());
+        framed.attributes().write(to);
+        print(context, "IEB147I " + records(bytes, attributes) + " RECORDS COPIED");
+        context.setReturnCode(0);
+    }
+
+    private static void conflict(ProgramContext context) {
+        print(context, "IEB311I CONFLICTING DCB PARAMETERS");
+        context.setReturnCode(12);
     }
 
     // ---- 制御文を読む ----

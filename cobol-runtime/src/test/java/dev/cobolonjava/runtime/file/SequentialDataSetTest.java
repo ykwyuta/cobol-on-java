@@ -10,6 +10,7 @@ import dev.cobolonjava.runtime.codepage.CodePages;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -823,5 +824,21 @@ class SequentialDataSetTest {
         file.close();
         file.open(OpenMode.INPUT);
         assertEquals(FileStatus.OPEN_CONFLICT, file.reverse());
+    }
+
+    @Test
+    @DisplayName("DD の記述と宣言が食い違えば OUTPUT でも 39、片方だけの記述は宣言が埋める (P-206)")
+    void theDdDescriptionIsCheckedAtOpen(@TempDir Path place) throws IOException {
+        Path data = Files.createFile(place.resolve("NEW"));
+        DataSetAttributes.describe(data, null, 8);
+        DataSetAttributes nine = new DataSetAttributes(RecordFormat.FIXED, 9, CodePages.DEFAULT);
+
+        assertEquals("39", SequentialDataSet.at(data, nine).open(OpenMode.OUTPUT));
+        SequentialDataSet file = SequentialDataSet.at(data, nine.withRecordLength(8));
+        assertEquals("00", file.open(OpenMode.OUTPUT));
+        file.write(CodePages.DEFAULT.encode("ABCDEFGH"));
+        file.close();
+        assertEquals(List.of("recfm=F", "lrecl=8", "codepage=IBM-1047"),
+                Files.readAllLines(DataSetAttributes.sidecarOf(data)));
     }
 }

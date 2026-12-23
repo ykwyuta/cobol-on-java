@@ -929,6 +929,11 @@ public final class Dfsort extends UtilityProgram {
                        DataSetAttributes attributes, boolean reformatted) {
         Path path = created(context, ddName);
         Records.Framed framed = Records.join(records, attributes, context.codePage(), reformatted);
+        DataSetAttributes target = Records.target(path, framed.attributes());
+        if (!Records.alike(framed.attributes(), target)) {
+            framed = Records.fitted(path, Records.split(framed.bytes(), framed.attributes()), framed.attributes(),
+                    target, context.codePage().space());
+        }
         writeSound(context, path, framed.bytes());
         framed.attributes().write(path);
     }

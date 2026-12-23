@@ -76,8 +76,12 @@ public final class JobJavaSource {
     }
 
     private static String assignment(DdAssignment dd) {
-        return "new DdAssignment(%s, %s, %sL, %s, %s)".formatted(literal(dd.name()),
-                target(dd.target()), dd.space(), dd.directoryBlocks(), dd.secondary());
+        DcbAttributes dcb = dd.dcb();
+        return "new DdAssignment(%s, %s, %sL, %s, %s%s)".formatted(literal(dd.name()),
+                target(dd.target()), dd.space(), dd.directoryBlocks(), dd.secondary(),
+                dcb.isEmpty() ? "" : ", new DcbAttributes(%s, %s, %s)".formatted(dcb.format() == null
+                        ? "null" : "dev.cobolonjava.runtime.file.RecordFormat." + dcb.format().name(),
+                        dcb.length(), literal(dcb.model())));
     }
 
     private static String target(DdTarget target) {

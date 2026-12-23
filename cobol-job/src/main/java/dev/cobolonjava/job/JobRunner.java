@@ -232,9 +232,7 @@ public final class JobRunner {
         for (Step step : job.steps()) {
             List<DdAssignment> dd = new ArrayList<>();
             for (DdAssignment assignment : step.dd()) {
-                dd.add(new DdAssignment(assignment.name(),
-                        withGenerations(assignment.target(), starts),
-                        assignment.space(), assignment.directoryBlocks(), assignment.secondary()));
+                dd.add(assignment.withTarget(withGenerations(assignment.target(), starts)));
             }
             steps.add(new Step(step.name(), step.program(), step.parm(), dd, step.condition()));
         }
@@ -628,6 +626,7 @@ public final class JobRunner {
                 Place place = locate(target);
                 allocateDataSet(name, target, place, assignment.partitioned(),
                         assignment.directoryBlocks());
+                describe(name, target.name(), place.dataSet(), place.path(), assignment.dcb());
                 dataSets.add(new Held(target.name(), place.path(), target.disposition(), false));
                 catalog.assign(name, place.path());
                 if (target.partitioned()) {
@@ -646,6 +645,8 @@ public final class JobRunner {
                 Path path = temporaryPath(temporary, target.name());
                 dataSets.add(new Held(null, allocateTemporary(name, temporary, target.name(),
                         assignment.directoryBlocks(), target.disposition()), target.disposition(), true));
+                describe(name, "&&" + target.name(), path.getParent().equals(temporary) ? path : path.getParent(),
+                        path, assignment.dcb());
                 catalog.assign(name, path);
                 if (!path.getParent().equals(temporary)) {
                     catalog.memberOfLibrary(name);
@@ -791,6 +792,60 @@ public final class JobRunner {
 
     private static String key(String name) {
         return name.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * {@code DD} の {@code RECFM} / {@code LRECL} を効かせる (設計 90、暫定判断 P-206)。
+     *
+     * <p>記述を持たないデータセット (新しく作ったもの、覚え書きの無いまま持ち込んだもの) では、これが記述に
+     * なる。持っているデータセットでは、ホストはその回の処理だけ {@code DD} を優先する。ここではその形を
+     * 持たないので、食い違えばステップを動かさない。黙って元の記述で進めると、違う切れ目で読んだ結果が残る。
+     *
+     * @param dataSet データセットの置き場。区分ならライブラリ
+     * @param path    開くもの。メンバを言っていなければ {@code dataSet} と同じ
+     */
+    private void describe(String ddName, String name, Path dataSet, Path path, DcbAttributes dcb) {
+        if (dcb.isEmpty()) {
+            return;
+        }
+        RecordFormat format = dcb.format();
+        int copiedLength = 0;
+        if (dcb.model() != null) {
+            Path model = system.onVolume(dcb.model());
+            if (!system.isCataloged(dcb.model()) || !Files.exists(model)) {
+                throw new AllocationFailure("IEF212I " + ddName + " - DATA SET NOT FOUND: " + dcb.model());
+            }
+            DataSetAttributes copied = attributesOf(model);
+            if (copied.format() != RecordFormat.LINE) {
+                format = format == null ? copied.format() : format;
+                copiedLength = copied.recordLength();
+            }
+        }
+        boolean library = Files.isDirectory(dataSet);
+        Path described = library && !Files.exists(path) ? dataSet : path;
+        if (!DataSetAttributes.hasDescription(described)) {
+            int length = dcb.length() > 0 ? dcb.dataLength(format) : copiedLength;
+            if (format != null || length > 0) {
+                DataSetAttributes.describe(library ? dataSet : path, format, length);
+            }
+            return;
+        }
+        DataSetAttributes held = attributesOf(described);
+        // 改行で切る形はホストに無い。比べようがないので、置かれている形で読む
+        if (held.format() == RecordFormat.LINE) {
+            return;
+        }
+        int length = dcb.length() > 0 ? dcb.dataLength(held.format()) : copiedLength;
+        if (format != null && format != held.format() || length > 0 && length != held.recordLength()) {
+            throw new AllocationFailure("IEF212I " + ddName + " - DCB DOES NOT MATCH THE DATA SET: " + name
+                    + " (RECFM=" + (held.format() == RecordFormat.FIXED ? "F" : "V") + ",LRECL="
+                    + (held.recordLength() + (held.format() == RecordFormat.VARIABLE ? 4 : 0)) + ")");
+        }
+    }
+
+    private static DataSetAttributes attributesOf(Path path) {
+        return Files.isDirectory(path) ? DataSetAttributes.ofMembers(path, DataSetAttributes.standard())
+                : DataSetAttributes.read(path);
     }
 
     /**
