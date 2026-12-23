@@ -212,3 +212,22 @@ bean にし、利用者が `CicsEnvironment.withAsync` で region の構成へ�
 | FREE CHILD | 3446 | INVREQ 16/50 |
 
 断るもの: RUN の `USERID`、`NOSUSPEND` と `TIMEOUT` の併記、RUN の CHANNEL に無い channel の名前 (条件が無い)。
+
+## 9. option の並びで渡す命令 (暫定判断 P-201)
+
+命令ごとに文の型を作ると、似た形の命令を足すたびに構文、意味、生成の 3 か所が増える。次の命令は、option の名前、
+定数、データ域の 3 つの並びにして `CicsExtendedCommands` へ渡す。読むのは `CicsExtendedParser` で、
+ここに無い命令と option の組は、これまでの `CicsBlockParser` が読む。
+
+| 命令 | EIBFN | 返す主な条件 |
+| --- | --- | --- |
+| `LINK` / `XCTL` の `CHANNEL`、`TRANSID` / `LENGTH` のデータ名 | 0E02 / 0E04 | PGMIDERR、INVREQ、CHANNELERR |
+| `HANDLE ABEND PROGRAM` | 0E0E | PGMIDERR |
+| `SUSPEND` | 1208 | — |
+| `INQUIRE PROGRAM` | 4E02 | PGMIDERR |
+| `DELETE CONTAINER` / `MOVE CONTAINER` | 3412 / 3440 | CONTAINERERR、CHANNELERR |
+| `STARTBROWSE` / `GETNEXT` / `ENDBROWSE CONTAINER` | 9626 / 9628 / 962A | CHANNELERR、END、TOKENERR |
+| `DEFINE` / `GET` / `UPDATE` / `REWIND` / `QUERY` / `DELETE` の `COUNTER` と `DCOUNTER` | 2004〜200E / 2014〜201E | INVREQ、SUPPRESSED、LENGERR |
+
+LINK の level ごとに、channel、COMMAREA の長さ (`EIBCALEN`)、`HANDLE` の表を持つ。LINK するたびに
+WORKING-STORAGE は初めの値から始まる。

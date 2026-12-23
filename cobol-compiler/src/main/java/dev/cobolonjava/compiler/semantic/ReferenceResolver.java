@@ -66,8 +66,28 @@ public final class ReferenceResolver {
      * @param allowAll {@code ALL} と書いた添字を許すか。組み込み関数の引数だけである
      */
     public DataReference resolve(CobolParser.IdentifierContext context, boolean allowAll) {
+        return resolve(context, allowAll, 0);
+    }
+
+    /**
+     * {@code ADDRESS OF 項目} の項目を解決する。構文解析は {@code ADDRESS} も名前の並びの頭として
+     * 読むので、それを除いた残りを名前と修飾とみなす。添字と部分参照も書ける。
+     */
+    public DataReference resolveSpecialRegister(CobolParser.IdentifierContext context) {
+        return resolve(context, false, 1);
+    }
+
+    /** {@code LENGTH OF 項目} の項目。長さは添字によらないので、表の要素を添字なしで書いてもよい。 */
+    public DataReference resolveLengthOf(CobolParser.IdentifierContext context, Origin origin) {
+        List<String> names = namesOf(context.qualifiedDataName());
+        DataItem item = resolveQualified(names.subList(1, names.size()), origin);
+        return item == null ? null : new DataReference(item, List.of(), null, origin);
+    }
+
+    private DataReference resolve(CobolParser.IdentifierContext context, boolean allowAll, int skip) {
         Origin origin = originOf(context);
-        DataItem item = resolveName(context.qualifiedDataName(), origin);
+        List<String> names = namesOf(context.qualifiedDataName());
+        DataItem item = resolveQualified(names.subList(skip, names.size()), origin);
         if (item == null) {
             return null;
         }
@@ -234,11 +254,15 @@ public final class ReferenceResolver {
 
     /** 修飾された名前から項目 1 個を決める。 */
     public DataItem resolveName(CobolParser.QualifiedDataNameContext context, Origin origin) {
+        return resolveQualified(namesOf(context), origin);
+    }
+
+    private static List<String> namesOf(CobolParser.QualifiedDataNameContext context) {
         List<String> names = new ArrayList<>();
         for (CobolParser.DataNameContext name : context.dataName()) {
             names.add(name.getText().toUpperCase(Locale.ROOT));
         }
-        return resolveQualified(names, origin);
+        return names;
     }
 
     /** 先頭が目的の名前、続きが修飾の名前である並びから項目 1 個を決める。 */

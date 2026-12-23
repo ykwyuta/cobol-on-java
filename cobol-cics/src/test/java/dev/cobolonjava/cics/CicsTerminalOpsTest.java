@@ -80,6 +80,14 @@ class CicsTerminalOpsTest {
         assertTrue(controlled.alarm());
 
         CicsRuntimeOps.sendControlCondition(context,
+                CicsRuntimeOps.SEND_ERASEAUP, CicsRuntimeOps.CURSOR_NONE, false);
+        BmsScreenSnapshot erased = ((CicsTerminalScreen.MapScreen)
+                execution.terminalScreen().orElseThrow()).snapshot();
+        assertEquals("      ", erased.field("NAME", 1).orElseThrow().data());
+        assertEquals(82, erased.cursorOffset());
+        assertTrue(erased.keyboardRestored());
+
+        CicsRuntimeOps.sendControlCondition(context,
                 CicsRuntimeOps.SEND_ERASE | CicsRuntimeOps.SEND_FREEKB, CicsRuntimeOps.CURSOR_NONE, false);
         assertEquals(new CicsTerminalScreen.TextScreen("", true, false),
                 execution.terminalScreen().orElseThrow());
@@ -96,6 +104,10 @@ class CicsTerminalOpsTest {
                 CicsRuntimeOps.SEND_ERASE | CicsRuntimeOps.SEND_FREEKB, false);
         assertEquals(new CicsTerminalScreen.TextScreen("Session ended", true, false),
                 execution.terminalScreen().orElseThrow());
+        Storage lines = Storage.copyOf(new byte[] {(byte) 0xC1, 0x15, 0x15, (byte) 0xC2});
+        CicsRuntimeOps.sendTextCondition(context, lines.whole(), CicsRuntimeOps.SEND_ERASE, false);
+        assertEquals(new CicsTerminalScreen.TextScreen("A" + " ".repeat(159) + "B", false, false),
+                execution.terminalScreen().orElseThrow(), "X'15' moves to the next 80-column line");
         assertThrows(CicsTaskStateException.class, () ->
                 CicsRuntimeOps.sendTextCondition(context, text.whole(), 0, false));
         assertThrows(CicsTaskStateException.class, () -> CicsRuntimeOps.sendMapCondition(

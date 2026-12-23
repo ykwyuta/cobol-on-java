@@ -1,6 +1,7 @@
 package dev.cobolonjava.job.utility;
 
 import dev.cobolonjava.runtime.codepage.CodePage;
+import dev.cobolonjava.runtime.file.AlternateIndexPath;
 import dev.cobolonjava.runtime.file.DataSetAllocation;
 import dev.cobolonjava.runtime.file.DataSetAttributes;
 import dev.cobolonjava.runtime.file.DataSetIoException;
@@ -67,6 +68,9 @@ abstract class UtilityProgram implements CobolProgram {
      */
     protected static Path opened(ProgramContext context, String ddName) {
         Path path = pathOf(context, ddName);
+        if (DataSetAttributes.clusterOf(path).startsWith(AlternateIndexPath.INDEX)) {
+            throw new DataSetOpenException("an alternate index is read through a path", path);
+        }
         // 返る状態コード (35) は捨てる。無いだけのデータセットは道具の言い分で報せる
         DataSetAllocation.opening(path, OpenMode.INPUT, false,
                 context.catalog().isMemberOfLibrary(ddName));
@@ -84,7 +88,8 @@ abstract class UtilityProgram implements CobolProgram {
      * 異常終了する。
      */
     protected static Path created(ProgramContext context, String ddName) {
-        Path path = pathOf(context, ddName);
+        // 経路へ書いたものは、基本クラスターへ入る
+        Path path = AlternateIndexPath.baseOf(pathOf(context, ddName));
         boolean member = context.catalog().isMemberOfLibrary(ddName);
         DataSetAllocation.opening(path, OpenMode.OUTPUT, false, member);
         Path library = path.getParent();
@@ -215,6 +220,10 @@ abstract class UtilityProgram implements CobolProgram {
 
     protected static byte[] readBytes(Path path) {
         try {
+            // 経路は代替索引の鍵の順に、基本クラスターのレコードを読む (暫定判断 P-203)
+            if (DataSetAttributes.clusterOf(path).startsWith(AlternateIndexPath.PATH)) {
+                return AlternateIndexPath.bytes(path);
+            }
             return Files.isReadable(path) ? Files.readAllBytes(path) : new byte[0];
         } catch (IOException e) {
             throw new DataSetIoException("read", path, e);

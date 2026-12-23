@@ -129,6 +129,29 @@ public final class BmsScreenComposer {
                 current.keyboardRestored() || freeKeyboard, current.alarm() || alarm);
     }
 
+    /**
+     * 保護されていない field を消す (ERASEAUP)。MDT を落とし、cursor を最初の保護されていない field に置き、
+     * keyboard を戻す。
+     */
+    public static BmsScreenSnapshot eraseUnprotected(BmsScreenSnapshot current) {
+        List<FieldState> fields = new ArrayList<>(current.fields());
+        int cursor = -1;
+        for (int i = 0; i < fields.size(); i++) {
+            FieldState field = fields.get(i);
+            if (field.attributes().contains(BasicAttribute.PROT)
+                    || field.attributes().contains(BasicAttribute.ASKIP)) {
+                continue;
+            }
+            fields.set(i, field.withData(" ".repeat(field.length())).withModified(false));
+            if (cursor < 0) {
+                cursor = ((field.position().row() - 1) * current.columns() + field.position().column())
+                        % (current.rows() * current.columns());
+            }
+        }
+        return new BmsScreenSnapshot(current.mapset(), current.map(), current.rows(), current.columns(), fields,
+                cursor < 0 ? 0 : cursor, true, current.alarm());
+    }
+
     private static List<FieldState> fromDefinition(BmsModel.Map map, CodePage codePage) {
         List<FieldState> out = new ArrayList<>();
         for (Field field : map.fields()) {

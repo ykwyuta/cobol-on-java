@@ -48,7 +48,7 @@ public final class Db2SystemCopyBookResolver implements CopyBookResolver {
      * <p>欄の名前と型は Db2 の公開文書にある SQLDA の説明 (SQLDAID 8 byte、SQLDABC 4 byte、SQLN / SQLD 2 byte、SQLVAR の
      * SQLTYPE / SQLLEN 2 byte、SQLDATA / SQLIND の番地、SQLNAME の長さと 30 文字) による。番地は P-123 の 4 byte の POINTER。
      * {@code OCCURS DEPENDING ON} をまだ持たないので、SQLVAR は Db2 for z/OS の上限の 750 個を固定で置く。
-     * 動的 SQL (PREPARE / DESCRIBE / USING DESCRIPTOR) はまだ無いので、置いた記述子を SQL が読み書きすることは無い。
+     * {@code DESCRIBE}、{@code PREPARE INTO}、{@code USING DESCRIPTOR} が読み書きする (暫定判断 P-202)。
      */
     private static final String SQLDA = String.join("\n",
             "       01  SQLDA.",

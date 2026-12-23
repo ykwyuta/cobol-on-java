@@ -106,6 +106,10 @@ public final class NumericItem {
         return usage;
     }
 
+    public CodePage codePage() {
+        return codePage;
+    }
+
     /** この項目が占めるバイト長。 */
     public int byteLength() {
         return switch (usage) {

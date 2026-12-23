@@ -107,6 +107,9 @@ class AbendCodeTest {
         assertSame(AbendCode.S0C7, AbendCode.of("S0C7"));
         assertSame(AbendCode.U4038, AbendCode.of("u4038"));
         assertNull(AbendCode.of("S9Z9"));
+        assertNull(AbendCode.of("U4096"));
+        assertSame(AbendCode.user(100), AbendCode.of("U0100"));
+        assertSame(AbendCode.of("S222"), AbendCode.of("s222"));
         assertNull(AbendCode.of(null));
     }
 

@@ -1,6 +1,7 @@
 package dev.cobolonjava.job.utility;
 
 import dev.cobolonjava.runtime.codepage.CodePage;
+import dev.cobolonjava.runtime.decimal.DataException;
 import dev.cobolonjava.runtime.decimal.Decimal;
 import dev.cobolonjava.runtime.item.NumericItem;
 import dev.cobolonjava.runtime.item.Usage;
@@ -122,46 +123,87 @@ record SortField(int offset, int length, Format format, boolean ascending) {
      * ある。{@code ICETOOL} の {@code VERIFY} は<b>読めないこと自体を報せる</b>のが仕事な
      * ので、握り潰さない道がここに要る。
      *
-     * <p>文字と 2 進数はどんなバイトでも読めるので、いつでも真である。{@code UFF} と
-     * {@code SFF} も同じで、数字だけを拾う形には読めないバイトというものが無い。
+     * <p>文字と 2 進数はどんなバイトでも読めるので、いつでも真である。文字で書いた数も
+     * 同じで、数字だけを拾う形には読めないバイトというものが無い。
+     *
+     * @param checkSign 符号まで見るか。{@code VERIFY} の {@code NOSIGN} は見ない
      */
-    boolean valid(byte[] record, CodePage codePage) {
-        if (format.free()) {
-            // 数字だけを拾う形には「読めないバイト」というものが無い
-            return format != Format.FS || readable(codePage.decode(slice(record, codePage)));
-        }
-        NumericItem item = item();
-        if (item == null) {
+    boolean valid(byte[] record, boolean checkSign, CodePage codePage) {
+        if (format != Format.ZD && format != Format.PD) {
             return true;
         }
-        try {
-            item.decode(slice(record, codePage));
-            return true;
-        } catch (RuntimeException e) {
-            return false;
+        byte[] bytes = slice(record, codePage);
+        for (int i = 0; i < bytes.length; i++) {
+            boolean last = i == bytes.length - 1;
+            int high = (bytes[i] >> 4) & 0x0F;
+            int low = bytes[i] & 0x0F;
+            int digit = format == Format.ZD ? low : last ? high : Math.max(high, low);
+            int sign = format == Format.ZD ? high : low;
+            if (digit > 9 || (last && checkSign && sign <= 9)) {
+                return false;
+            }
         }
+        return true;
     }
 
     /**
-     * 値を書き戻すバイト列。
+     * 計算に使う値。{@link #number} と違い、読めない 10 進数は {@code S0C7} になる。
      *
-     * @return 書き戻せない形なら {@code null}
+     * <p>{@code SUM} も数の書き直しも、ホストでは不正な数字と符号で 0C7 になる。ふるい分けと
+     * 鍵の比べだけが調べない。
      */
-    byte[] encode(Decimal value) {
-        if (format.free()) {
-            // 文字で書いた数は読む形であって、書き戻す形ではない
-            return null;
+    BigInteger exact(byte[] record, CodePage codePage) {
+        if (format == Format.ZD || format == Format.PD) {
+            byte[] bytes = slice(record, codePage);
+            int sign = format == Format.PD ? bytes[length - 1] & 0x0F : (bytes[length - 1] >> 4) & 0x0F;
+            if (sign < 0x0A) {
+                throw new DataException("invalid sign nibble " + Integer.toHexString(sign));
+            }
+            return item().decode(bytes).toBigDecimal().toBigInteger();
         }
-        if (format == Format.BI) {
-            byte[] out = new byte[length];
-            byte[] bytes = value.magnitude().toByteArray();
-            int from = Math.max(0, bytes.length - length);
-            int to = out.length - (bytes.length - from);
-            System.arraycopy(bytes, from, out, Math.max(to, 0), bytes.length - from);
-            return out;
-        }
-        NumericItem item = item();
-        return item == null ? null : item.encode(value);
+        return number(record, codePage).toBigDecimal().toBigInteger();
+    }
+
+    /** 書き直すのに要る桁数 (DFSORT の手引きの表 52)。 */
+    int digits() {
+        return switch (format) {
+            case PD -> Math.min(31, Math.max(1, 2 * length - 1));
+            case BI, FI -> new int[] {3, 5, 8, 10, 13, 15, 17, 20}[Math.min(length, 8) - 1];
+            default -> Math.min(31, length);
+        };
+    }
+
+    /** 合計を書くのに要る桁数 (同じ手引きの表 63)。 */
+    int totalDigits() {
+        return switch (format) {
+            case PD -> length <= 8 ? 15 : 31;
+            case BI, FI -> length <= 4 ? 10 : 20;
+            default -> length <= 15 ? 15 : 31;
+        };
+    }
+
+    /**
+     * {@code SUM} の結果を書き戻すバイト列。正のゾーン 10 進数の符号は {@code F} である
+     * ({@code ZDPRINT} が既定)。
+     *
+     * @return 入りきらないか、足せない形なら {@code null}
+     */
+    byte[] encode(BigInteger value, CodePage codePage) {
+        boolean fits = switch (format) {
+            case ZD -> value.abs().toString().length() <= length;
+            case PD -> value.abs().toString().length() < 2 * length;
+            case BI -> value.signum() >= 0 && value.bitLength() <= 8 * length;
+            case FI -> value.bitLength() < 8 * length;
+            default -> false;
+        };
+        return fits ? SortEdit.convert(value, format, length, codePage) : null;
+    }
+
+    /** 鍵としての比べ方。符号の書き方が違っても値が同じなら等しい。 */
+    int compare(byte[] left, byte[] right, CodePage codePage) {
+        return format == Format.CH || format == Format.BI
+                ? compareBytes(slice(left, codePage), slice(right, codePage))
+                : number(left, codePage).compareTo(number(right, codePage));
     }
 
     // ---- バイト列の扱い ----
@@ -212,20 +254,28 @@ record SortField(int offset, int length, Format format, boolean ascending) {
      * 壊れた数になるので、形を分けてある。
      *
      * <ul>
-     *   <li>{@code FS} は空白・符号・数字だけを許す。ほかの文字があれば読めない
+     *   <li>{@code FS} は<b>右端から</b>数字を読み、最初に出た数字でない文字を符号とみなす。
+     *       それより左は見ない ({@code -} なら負、ほかは正)
      *   <li>{@code UFF} は<b>数字だけを拾う</b>。符号は持たないので、いつでも 0 以上である
-     *   <li>{@code SFF} は数字だけを拾い、前か後ろの {@code -} を符号として読む
+     *   <li>{@code SFF} は数字だけを拾い、どこかに {@code -} か {@code )} があれば負とする
      * </ul>
      */
     private Decimal free(byte[] bytes, CodePage codePage) {
         String text = codePage.decode(bytes);
-        if (format == Format.FS && !readable(text)) {
-            // ふるい分けを止めない。読めないこと自体は valid() が報せる
-            return Decimal.zero(0);
+        boolean negative = false;
+        if (format == Format.FS) {
+            int from = text.length();
+            while (from > 0 && isDigit(text.charAt(from - 1))) {
+                from--;
+            }
+            negative = from > 0 && text.charAt(from - 1) == '-';
+            text = text.substring(from);
+        } else if (format == Format.SFF) {
+            negative = text.indexOf('-') >= 0 || text.indexOf(')') >= 0;
         }
         StringBuilder digits = new StringBuilder();
         for (int i = 0; i < text.length(); i++) {
-            if (Character.isDigit(text.charAt(i))) {
+            if (isDigit(text.charAt(i))) {
                 digits.append(text.charAt(i));
             }
         }
@@ -233,34 +283,11 @@ record SortField(int offset, int length, Format format, boolean ascending) {
             return Decimal.zero(0);
         }
         Decimal value = Decimal.of(new BigInteger(digits.toString()), 0);
-        return negative(text) ? value.negate() : value;
+        return negative ? value.negate() : value;
     }
 
-    /** 符号が付いているか。{@code UFF} は符号を持たない。 */
-    private boolean negative(String text) {
-        if (format == Format.UFF) {
-            return false;
-        }
-        String trimmed = text.trim();
-        if (format == Format.SFF && (trimmed.endsWith("-") || trimmed.toUpperCase(Locale.ROOT)
-                .endsWith("CR"))) {
-            return true;
-        }
-        return trimmed.startsWith("-");
-    }
-
-    /** {@code FS} として読めるか。空白と 1 つの符号と数字だけでできていること。 */
-    private static boolean readable(String text) {
-        String trimmed = text.trim();
-        if (trimmed.startsWith("+") || trimmed.startsWith("-")) {
-            trimmed = trimmed.substring(1).trim();
-        }
-        for (int i = 0; i < trimmed.length(); i++) {
-            if (!Character.isDigit(trimmed.charAt(i))) {
-                return false;
-            }
-        }
-        return true;
+    private static boolean isDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 
     /**

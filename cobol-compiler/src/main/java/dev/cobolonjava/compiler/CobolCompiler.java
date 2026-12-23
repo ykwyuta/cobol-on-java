@@ -732,8 +732,11 @@ public final class CobolCompiler {
      */
     private static ProgramSignature programSignature(
             String program, ProcedureBuilder.Result procedure, boolean implicitUsing) {
+        // USING DFHCOMMAREA と自分で書いた形も、translator が補った形と同じに扱う
+        boolean commarea = implicitUsing || procedure.parameters().size() == 1
+                && "DFHCOMMAREA".equals(procedure.parameters().get(0).name());
         List<ProgramParameter> parameters = procedure.parameters().stream()
-                .map(item -> implicitUsing
+                .map(item -> commarea
                         // CICS は COMMAREA を渡さないこと (EIBCALEN=0) も、宣言と違う長さで渡すこともある。
                         // 範囲外を読んだときに失敗させ、入口では断らない (暫定判断 P-122)
                         ? new ProgramParameter(item.name(), 0, Short.MAX_VALUE,

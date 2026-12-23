@@ -6,36 +6,39 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.WeakHashMap;
 
 /**
  * POINTER の値と記憶域の位置の対応 (設計 85 §6、暫定判断 P-150)。
  *
- * <p>この処理系は記憶域をホストの番地に置かないので、POINTER の 4 byte には実行単位の中で振った番号を置く。
- * 同じ記憶域の同じ位置には同じ番号を返すので、POINTER どうしの比較は位置の比較になる。0 は NULL。
- * 番号はホストの番地ではないので、番地の算術や、別の実行単位へ渡した POINTER は意味を持たない。
+ * <p>この処理系は記憶域をホストの番地に置かないので、実行単位の中に 31 bit の番地の空間を 1 つ作り、番地を
+ * 尋ねられた記憶域へ、その大きさの<b>連続した範囲</b>を割り当てる。同じ記憶域の中の位置の差は番地の差に
+ * なるので、{@code SET ptr UP BY n} や {@code POINTERADD} は番地の足し算で正しい位置を指す。0 は NULL。
+ * 割り当てる値そのものはホストの番地と一致せず、別の実行単位へ渡した POINTER は意味を持たない。
  *
  * <p>実行単位は特殊レジスタの置き場 ({@link ProgramContext#registers()}) で見分ける。置き場は文脈の写しの間で
  * 分け合われ、実行単位が終われば対応も一緒に捨てられる。
  */
 public final class AddressSpace {
 
-    /** 番号の始まりと間隔。0 (NULL) や小さな値と重ならないようにする。 */
+    /** 割り当ての始まりと境界。0 (NULL) や小さな値と重ならないようにする。 */
     private static final int FIRST = 0x0001_0000;
     private static final int STEP = 16;
 
     private static final Map<Storage, AddressSpace> BY_RUN_UNIT =
             Collections.synchronizedMap(new WeakHashMap<>());
 
-    /** 番号が指す位置。 */
+    /** 番地が指す位置。 */
     public record Location(Storage storage, int offset) {
     }
 
-    private final Map<Storage, Map<Integer, Integer>> numbers = new IdentityHashMap<>();
+    private final Map<Storage, Integer> bases = new IdentityHashMap<>();
+    private final TreeMap<Integer, Storage> ranges = new TreeMap<>();
     private final java.util.Set<Storage> allocations =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Storage, Boolean> released = new WeakHashMap<>();
-    private final List<Location> locations = new ArrayList<>();
+    private long next = FIRST;
 
     private AddressSpace() {
     }
@@ -45,33 +48,53 @@ public final class AddressSpace {
         return BY_RUN_UNIT.computeIfAbsent(context.registers(), ignored -> new AddressSpace());
     }
 
-    /** 記憶域の位置に番号を振る。同じ位置には同じ番号を返す。 */
+    /** 記憶域の位置の番地。同じ位置には同じ番地を返す。 */
     public synchronized int addressOf(Storage storage, int offset) {
         if (isReleased(storage)) {
             throw new dev.cobolonjava.runtime.abend.Abend(
                     dev.cobolonjava.runtime.abend.AbendCode.S0C4, "storage has been freed");
         }
-        Map<Integer, Integer> offsets = numbers.computeIfAbsent(storage, ignored -> new java.util.HashMap<>());
-        Integer known = offsets.get(offset);
-        if (known != null) {
-            return known;
+        Integer base = bases.get(storage);
+        if (base == null) {
+            base = reserve(span(storage));
+            bases.put(storage, base);
+            ranges.put(base, storage);
         }
-        if (locations.size() >= (Integer.MAX_VALUE - FIRST) / STEP) {
-            throw new IllegalStateException("too many addresses in one run unit");
-        }
-        int address = FIRST + locations.size() * STEP;
-        locations.add(new Location(storage, offset));
-        offsets.put(offset, address);
-        return address;
+        return base + offset;
     }
 
-    /** 番号が指す位置。この実行単位で振った番号でなければ null。 */
+    /** 端の次の位置も指せるよう、隣の範囲との間を必ず空ける。 */
+    private static long span(Storage storage) {
+        return ((long) storage.size() + 2 * STEP - 1) / STEP * STEP;
+    }
+
+    private int reserve(long span) {
+        if (next + span <= FIRST_ENTRY) {
+            int base = (int) next;
+            next += span;
+            return base;
+        }
+        // 上の端まで使ったら、解放された隙間を頭から探す
+        long base = FIRST;
+        for (Map.Entry<Integer, Storage> range : ranges.entrySet()) {
+            if (range.getKey() - base >= span) {
+                return (int) base;
+            }
+            base = range.getKey() + span(range.getValue());
+        }
+        if (FIRST_ENTRY - base >= span) {
+            return (int) base;
+        }
+        throw new IllegalStateException("the address space of one run unit is exhausted");
+    }
+
+    /** 番地が指す位置。割り当てた範囲 (端の次の位置まで) に入らなければ null。 */
     public synchronized Location locate(int address) {
-        long index = ((long) address - FIRST) / STEP;
-        if (address < FIRST || ((long) address - FIRST) % STEP != 0 || index >= locations.size()) {
+        Map.Entry<Integer, Storage> range = ranges.floorEntry(address);
+        if (range == null || address - range.getKey() > range.getValue().size()) {
             return null;
         }
-        return locations.get((int) index);
+        return new Location(range.getValue(), address - range.getKey());
     }
 
     synchronized void allocated(Storage storage) {
@@ -85,10 +108,7 @@ public final class AddressSpace {
         }
         Storage storage = location.storage();
         released.put(storage, Boolean.TRUE);
-        Map<Integer, Integer> offsets = numbers.remove(storage);
-        for (int number : offsets.values()) {
-            locations.set((number - FIRST) / STEP, null);
-        }
+        ranges.remove(bases.remove(storage));
         return true;
     }
 
@@ -97,7 +117,7 @@ public final class AddressSpace {
     }
 
     /**
-     * 入口の番号の始まり。データの番号 ({@link #FIRST} から上へ伸びる) と重ならないよう、
+     * 入口の番号の始まり。データの番地 ({@link #FIRST} から上へ伸びる) と重ならないよう、
      * 31 bit の番地の上の端に置く。重なると、データを指す POINTER を手続きポインタへ
      * 写して呼んだときに、たまたま当たった入口が動いてしまう。
      */

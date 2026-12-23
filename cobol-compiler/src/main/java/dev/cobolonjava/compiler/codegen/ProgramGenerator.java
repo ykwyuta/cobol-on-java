@@ -151,6 +151,10 @@ public final class ProgramGenerator {
      */
     private final String trunc;
     private final boolean zeusCompatibility;
+    /** {@code DISPSIGN(SEP)}。符号つきの項目を、先頭に離した符号を付けて表示する。 */
+    private final boolean displaySeparate;
+    /** 組み立て中の算術が、浮動小数点で評価するものか (暫定判断 P-127)。 */
+    private boolean floatingArithmetic;
 
     /**
      * このプログラムの照合順序 (要件 FR-054)。
@@ -188,6 +192,7 @@ public final class ProgramGenerator {
                     + "[" + Type.getDescriptor(DataView.class);
     /** 段落のメソッド。次にどこへ行くかを返す。 */
     private static final String PARAGRAPH_DESCRIPTOR = "(" + FRAME + ")I";
+    private static final String SHARED_DESCRIPTOR = "(" + FRAME + ")V";
     /** {@code dispatch(段落の番号, 記憶域, 文脈, 引数)}。 */
     private static final String DISPATCH_DESCRIPTOR = "(I" + FRAME + ")I";
     /** {@code performRange(最初, 最後, 記憶域, 文脈, 引数)}。 */
@@ -257,6 +262,7 @@ public final class ProgramGenerator {
         this.noZwb = options.has("NOZWB") && !options.toggle("ZWB");
         this.trunc = truncMode(options);
         this.zeusCompatibility = options.zeusCompatibility();
+        this.displaySeparate = displaySeparate(options);
         this.arithmeticDigits = options.intermediateDigits();
         this.classSigns = classSigns(options);
         this.specialNames = specialNames;
@@ -271,6 +277,16 @@ public final class ProgramGenerator {
         return preferred ? dev.cobolonjava.runtime.verb.ClassTest.SIGNS_PREFERRED
                 : alternate ? dev.cobolonjava.runtime.verb.ClassTest.SIGNS_ALTERNATE
                 : dev.cobolonjava.runtime.verb.ClassTest.SIGNS_PRIMARY;
+    }
+
+    /** PICTURE に {@code S} があるか。SIGN 句は持ち方を変えるだけで、符号の有無は決めない。 */
+    static boolean hasSign(DataItem item) {
+        return item.picture() != null && item.picture().signPosition().isSigned();
+    }
+
+    static boolean displaySeparate(CompilerOptions options) {
+        return options.value("DISPSIGN")
+                .map(v -> v.strip().toUpperCase(java.util.Locale.ROOT).startsWith("S")).orElse(false);
     }
 
     static String truncMode(CompilerOptions options) {
@@ -440,6 +456,9 @@ public final class ProgramGenerator {
         }
         for (int i = 0; i < paragraphs.size(); i++) {
             emitParagraph(i, paragraphs.get(i));
+        }
+        for (int i = 0; i < sharedBodies.size(); i++) {
+            emitShared(i);
         }
         emitStaticInitializer();
         writer.visitEnd();
@@ -747,6 +766,42 @@ public final class ProgramGenerator {
         });
     }
 
+    /** 別のメソッドに出す並び。名前から、メソッドの番号と中身を引く。 */
+    private final Map<String, Integer> sharedMethods = new LinkedHashMap<>();
+    private final List<List<Runnable>> sharedBodies = new ArrayList<>();
+
+    private void planShared(Statement.Shared statement, List<Runnable> body) {
+        Integer known = sharedMethods.get(statement.key());
+        int index = known == null ? sharedMethods.size() : known;
+        if (known == null) {
+            sharedMethods.put(statement.key(), index);
+            sharedBodies.add(List.of());
+            // 局所変数の番号はメソッドごとに振る
+            int enclosing = nextLocal;
+            nextLocal = FIRST_FREE_LOCAL;
+            sharedBodies.set(index, planStatements(statement.statements()));
+            nextLocal = enclosing;
+        }
+        body.add(() -> {
+            run.visitVarInsn(Opcodes.ALOAD, 0);
+            run.visitVarInsn(Opcodes.ALOAD, 1);
+            run.visitVarInsn(Opcodes.ALOAD, 2);
+            run.visitVarInsn(Opcodes.ALOAD, ARGUMENTS_LOCAL);
+            run.visitMethodInsn(Opcodes.INVOKESPECIAL, internal, "shared$" + index,
+                    SHARED_DESCRIPTOR, false);
+        });
+    }
+
+    private void emitShared(int index) {
+        run = writer.visitMethod(Opcodes.ACC_PRIVATE, "shared$" + index, SHARED_DESCRIPTOR, null, null);
+        nameParameters(run, "storage", "context", "arguments");
+        run.visitCode();
+        sharedBodies.get(index).forEach(Runnable::run);
+        run.visitInsn(Opcodes.RETURN);
+        run.visitMaxs(0, 0);
+        run.visitEnd();
+    }
+
     private List<Runnable> planStatements(List<Statement> statements) {
         List<Runnable> body = new ArrayList<>();
         for (Statement statement : statements) {
@@ -754,6 +809,8 @@ public final class ProgramGenerator {
             if (statement instanceof Statement.Sequence sequence) {
                 // 意味解析で展開された文の並び。そのまま並べて出す
                 body.addAll(planStatements(sequence.statements()));
+            } else if (statement instanceof Statement.Shared shared) {
+                planShared(shared, body);
             } else if (statement instanceof Statement.Sentence sentence) {
                 planSentence(sentence, body);
             } else if (statement instanceof Statement.NextSentence) {
@@ -865,12 +922,16 @@ public final class ProgramGenerator {
                 planFree(free, body);
             } else if (statement instanceof Statement.SetPointer setPointer) {
                 planSetPointer(setPointer, body);
+            } else if (statement instanceof Statement.StepPointer stepPointer) {
+                planStepPointer(stepPointer, body);
             } else if (statement instanceof Statement.SetEntry setEntry) {
                 planSetEntry(setEntry, body);
             } else if (statement instanceof Statement.Cics cics) {
                 planCics(cics, body);
             } else if (statement instanceof Statement.CicsCondition condition) {
                 planCicsCondition(condition, body);
+            } else if (statement instanceof Statement.CicsExtended extended) {
+                planCicsExtended(extended, body);
             } else if (statement instanceof Statement.CicsHandleStack handleStack) {
                 planCicsHandleStack(handleStack, body);
             } else if (statement instanceof Statement.CicsAbendHandler abendHandler) {
@@ -1059,6 +1120,10 @@ public final class ProgramGenerator {
             if (statement.action() == Statement.CicsConditionAction.IGNORE) {
                 run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "ignoreCondition",
                         "(" + CONTEXT + "I)V", false);
+            } else if (statement.action() == Statement.CicsConditionAction.AID) {
+                push(target);
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "handleAid",
+                        "(" + CONTEXT + "II)V", false);
             } else if (statement.target() == null) {
                 run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "resetCondition",
                         "(" + CONTEXT + "I)V", false);
@@ -1068,6 +1133,49 @@ public final class ProgramGenerator {
                         "(" + CONTEXT + "II)V", false);
             }
         });
+    }
+
+    /** optionの名前、定数、データ域を3つの配列にして実行時へ渡す。 */
+    private void planCicsExtended(Statement.CicsExtended statement, List<Runnable> body) {
+        List<Statement.CicsExtendedOption> options = statement.options();
+        List<Runnable> areas = new ArrayList<>();
+        for (Statement.CicsExtendedOption option : options) {
+            Runnable area = option.data() == null
+                    ? () -> run.visitInsn(Opcodes.ACONST_NULL) : planWholeView(option.data(), statement.origin());
+            if (area == null) {
+                return;
+            }
+            areas.add(area);
+        }
+        body.add(() -> {
+            run.visitVarInsn(Opcodes.ALOAD, 2);
+            run.visitLdcInsn(statement.command());
+            pushArray("java/lang/String", options.size(), i -> run.visitLdcInsn(options.get(i).name()));
+            pushArray("java/lang/String", options.size(), i -> {
+                if (options.get(i).literal() == null) {
+                    run.visitInsn(Opcodes.ACONST_NULL);
+                } else {
+                    run.visitLdcInsn(options.get(i).literal());
+                }
+            });
+            pushArray(DATA_VIEW, options.size(), i -> areas.get(i).run());
+            run.visitInsn(statement.suppressDefaultHandling() ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+            run.visitMethodInsn(Opcodes.INVOKESTATIC, "dev/cobolonjava/cics/CicsExtendedCommands", "execute",
+                    "(" + CONTEXT + "Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[L" + DATA_VIEW
+                            + ";Z)I", false);
+            emitCicsConditionTransfer();
+        });
+    }
+
+    private void pushArray(String type, int size, java.util.function.IntConsumer element) {
+        push(size);
+        run.visitTypeInsn(Opcodes.ANEWARRAY, type);
+        for (int i = 0; i < size; i++) {
+            run.visitInsn(Opcodes.DUP);
+            push(i);
+            element.accept(i);
+            run.visitInsn(Opcodes.AASTORE);
+        }
     }
 
     private void planCicsHandleStack(
@@ -1107,7 +1215,39 @@ public final class ProgramGenerator {
     private static final String DB2_OPS = "dev/cobolonjava/db2/Db2RuntimeOps";
 
     /** EXEC SQL を実行する命令 (要件 FR-150)。host variable の形は翻訳時の整数の組で渡す。 */
+    /** SQL の文と、そのあとの WHENEVER の行き先への移り。 */
     private void planSql(Statement.Sql statement, List<Runnable> body) {
+        planSqlStatement(statement, body);
+        Statement.SqlHandlers handlers = statement.handlers();
+        if (handlers.isEmpty()) {
+            return;
+        }
+        int[] targets = new int[3];
+        List<String> names = java.util.Arrays.asList(handlers.notFound(), handlers.error(), handlers.warning());
+        for (int i = 0; i < targets.length; i++) {
+            targets[i] = names.get(i) == null ? -1 : paragraphNames.indexOf(names.get(i));
+            if (names.get(i) != null && targets[i] < 0) {
+                report(statement.origin(), "undefined WHENEVER paragraph: " + names.get(i));
+                return;
+            }
+        }
+        Runnable sqlca = planWholeView(statement.sqlca(), statement.origin());
+        if (sqlca == null) {
+            return;
+        }
+        body.add(() -> {
+            run.visitVarInsn(Opcodes.ALOAD, 2);
+            sqlca.run();
+            for (int target : targets) {
+                push(target);
+            }
+            run.visitMethodInsn(Opcodes.INVOKESTATIC, DB2_OPS, "whenever",
+                    "(" + CONTEXT + "L" + DATA_VIEW + ";III)I", false);
+            emitCicsConditionTransfer();
+        });
+    }
+
+    private void planSqlStatement(Statement.Sql statement, List<Runnable> body) {
         Runnable sqlca = planWholeView(statement.sqlca(), statement.origin());
         if (sqlca == null) {
             return;
@@ -1529,13 +1669,15 @@ public final class ProgramGenerator {
 
     private void planCicsReceiveMap(Statement.CicsReceiveMap statement, List<Runnable> body) {
         Runnable into = planWholeView(statement.into(), statement.origin());
-        if (into == null) {
+        Runnable mapset = planBmsName(statement.mapset(), statement.mapsetData(), statement.origin());
+        Runnable map = planBmsName(statement.map(), statement.mapData(), statement.origin());
+        if (into == null || mapset == null || map == null) {
             return;
         }
         body.add(() -> {
             run.visitVarInsn(Opcodes.ALOAD, 2);
-            run.visitLdcInsn(statement.mapset());
-            run.visitLdcInsn(statement.map());
+            mapset.run();
+            map.run();
             into.run();
             run.visitInsn(statement.asis() ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
             run.visitInsn(statement.suppressDefaultHandling() ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
@@ -1545,7 +1687,32 @@ public final class ProgramGenerator {
         });
     }
 
+    /** MAP / MAPSET の名前。データ名なら実行時に読む。 */
+    private Runnable planBmsName(String literal, DataReference data, Origin origin) {
+        if (data == null) {
+            return () -> pushNullableString(literal);
+        }
+        Runnable view = planWholeView(data, origin);
+        return view == null ? null : () -> {
+            run.visitVarInsn(Opcodes.ALOAD, 2);
+            view.run();
+            run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "bmsName",
+                    "(" + CONTEXT + "L" + DATA_VIEW + ";)Ljava/lang/String;", false);
+        };
+    }
+
     private void planCicsSend(Statement.CicsSend statement, List<Runnable> body) {
+        Runnable mapset = planBmsName(statement.mapset(), statement.mapsetData(), statement.origin());
+        Runnable map = planBmsName(statement.map(), statement.mapData(), statement.origin());
+        Runnable numberData = statement.cursorData() == null
+                ? null : planWholeView(statement.cursorData(), statement.origin());
+        if (mapset == null || map == null || statement.cursorData() != null && numberData == null) {
+            return;
+        }
+        Runnable number = numberData == null ? () -> push(statement.cursor()) : () -> {
+            numberData.run();
+            run.visitMethodInsn(Opcodes.INVOKESTATIC, CICS_OPS, "sendNumber", "(L" + DATA_VIEW + ";)I", false);
+        };
         Runnable from = statement.from() == null
                 ? () -> run.visitInsn(Opcodes.ACONST_NULL)
                 : planWholeView(statement.from(), statement.origin());
@@ -1558,11 +1725,11 @@ public final class ProgramGenerator {
             String method;
             switch (statement.kind()) {
                 case MAP -> {
-                    run.visitLdcInsn(statement.mapset());
-                    run.visitLdcInsn(statement.map());
+                    mapset.run();
+                    map.run();
                     from.run();
                     push(statement.flags());
-                    push(statement.cursor());
+                    number.run();
                     method = "sendMapCondition";
                     descriptor = "(" + CONTEXT + "Ljava/lang/String;Ljava/lang/String;L"
                             + DATA_VIEW + ";IIZ)I";
@@ -1570,12 +1737,13 @@ public final class ProgramGenerator {
                 case TEXT -> {
                     from.run();
                     push(statement.flags());
+                    number.run();
                     method = "sendTextCondition";
-                    descriptor = "(" + CONTEXT + "L" + DATA_VIEW + ";IZ)I";
+                    descriptor = "(" + CONTEXT + "L" + DATA_VIEW + ";IIZ)I";
                 }
                 default -> {
                     push(statement.flags());
-                    push(statement.cursor());
+                    number.run();
                     method = "sendControlCondition";
                     descriptor = "(" + CONTEXT + "IIZ)I";
                 }
@@ -1787,15 +1955,58 @@ public final class ProgramGenerator {
                 && needsDisplayConversion(reference.reference())) {
             Runnable value = planSourceDecimal(operand, origin);
             DataItem item = reference.reference().item();
+            if (isFloating(reference.reference())) {
+                return value == null ? null : () -> {
+                    value.run();
+                    push(item.usage() == Usage.COMP_1 ? 4 : 8);
+                    loadCodePage();
+                    run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "displayFloat",
+                            "(" + DECIMAL + "I" + CODE_PAGE + ")[B", false);
+                };
+            }
             String shape = displayShapeConstant(item, origin);
             if (value == null || shape == null) {
                 return null;
             }
+            if (item.usage() == Usage.COMP_3) {
+                Runnable offset = planAddress(reference.reference(), origin);
+                String packed = numericItemConstant(item, origin);
+                if (offset == null || packed == null) {
+                    return null;
+                }
+                return () -> {
+                    run.visitFieldInsn(Opcodes.GETSTATIC, internal, packed, NUMERIC_ITEM);
+                    offset.run();
+                    run.visitFieldInsn(Opcodes.GETSTATIC, internal, shape, NUMERIC_ITEM);
+                    push(displaySeparate && hasSign(item) ? 1 : 0);
+                    run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "displayPacked",
+                            "(" + NUMERIC_ITEM + "L" + STORAGE + ";I" + NUMERIC_ITEM + "Z)[B", false);
+                };
+            }
             return () -> {
                 value.run();
                 run.visitFieldInsn(Opcodes.GETSTATIC, internal, shape, NUMERIC_ITEM);
-                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "displayForm",
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS,
+                        displaySeparate && hasSign(item) ? "displaySeparate" : "displayForm",
                         "(" + DECIMAL + NUMERIC_ITEM + ")[B", false);
+            };
+        }
+        if (operand instanceof Operand.Function function && function.returns().isNumeric()) {
+            Runnable value = planFunctionDecimal(function);
+            if (value == null) {
+                return null;
+            }
+            boolean floating = function.intrinsic().returnsFloating();
+            // LENGTH と BYTE-LENGTH は 9 桁の整数を返す
+            int digits = function.intrinsic() == Intrinsic.LENGTH
+                    || function.intrinsic() == Intrinsic.BYTE_LENGTH ? 9 : 0;
+            return () -> {
+                value.run();
+                push(floating ? 8 : digits);
+                loadCodePage();
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS,
+                        floating ? "displayFloat" : "displayFunction",
+                        "(" + DECIMAL + "I" + CODE_PAGE + ")[B", false);
             };
         }
         int length = operand instanceof Operand.Reference reference
@@ -1805,25 +2016,44 @@ public final class ProgramGenerator {
     }
 
     /** 記憶域の形のままでは読めない項目かどうか。 */
-    private static boolean needsDisplayConversion(DataReference reference) {
+    private boolean needsDisplayConversion(DataReference reference) {
         if (reference.refMod() != null || !DataCategory.of(reference).isNumeric()) {
             return false;
         }
         Usage usage = reference.item().usage();
+        if (displaySeparate && hasSign(reference.item()) && !reference.item().signPosition().isSeparate()) {
+            return true;
+        }
         return usage != null && usage != Usage.DISPLAY;
+    }
+
+    /**
+     * 表示に使う PICTURE。記憶域の幅いっぱいまで値を持てる 2 進項目 ({@code COMP-5} と
+     * {@code TRUNC(BIN)}) は、PICTURE の桁数でなく幅の桁数 (5・10・20 桁) で出す。
+     */
+    static String displayPicture(DataItem item, String trunc) {
+        Picture picture = item.picture();
+        boolean wide = item.usage() == Usage.COMP_5 || (item.usage() == Usage.COMP && trunc.equals("BIN"));
+        int scale = picture.scale();
+        int digits = switch (item.length()) {
+            case 2 -> 5;
+            case 4 -> 10;
+            default -> 20;
+        };
+        if (!wide || scale < 0 || scale > picture.digits()) {
+            return picture.source();
+        }
+        return "S9(" + (digits - scale) + ")" + (scale == 0 ? "" : "V9(" + scale + ")");
     }
 
     /** 同じ桁数・同じ小数部の {@code DISPLAY} 項目。表示の形へ直すために使う。 */
     private String displayShapeConstant(DataItem item, Origin origin) {
-        if (item.picture() == null) {
-            report(origin, "DISPLAY of a floating-point item is not supported yet");
-            return null;
-        }
-        String key = "S:" + item.picture().source();
+        String picture = displayPicture(item, trunc);
+        String key = "S:" + picture;
         return constants.computeIfAbsent(key, k -> {
             String name = "S" + constants.size();
             return new Constant(name, NUMERIC_ITEM, () -> {
-                clinit.visitLdcInsn(item.picture().source());
+                clinit.visitLdcInsn(picture);
                 clinit.visitFieldInsn(Opcodes.GETSTATIC, Type.getInternalName(Usage.class),
                         Usage.DISPLAY.name(), Type.getDescriptor(Usage.class));
                 clinit.visitMethodInsn(Opcodes.INVOKESTATIC,
@@ -4309,9 +4539,8 @@ public final class ProgramGenerator {
             String field = bytesConstant(bytes);
             return () -> run.visitFieldInsn(Opcodes.GETSTATIC, internal, field, "[B");
         }
-        DataReference reference = ((Operand.Reference) operand).reference();
-        return planSourceBytes(operand, origin,
-                reference.constantLength().orElse(0));
+        return planSourceBytes(operand, origin, operand instanceof Operand.Reference reference
+                ? reference.reference().constantLength().orElse(0) : 0);
     }
 
     private Runnable planTallyAdd(Statement.Inspect.InspectClause clause, int index, int array,
@@ -4797,6 +5026,13 @@ public final class ProgramGenerator {
         if (current == null || by == null) {
             return null;
         }
+        if (isFloating(level.target()) || isFloating(level.by())) {
+            return planReceive(level.target(), () -> {
+                current.run();
+                by.run();
+                emitFloatOperator('+');
+            }, "NEAREST_AWAY_FROM_ZERO", origin);
+        }
         return planStore(level.target(), () -> {
             current.run();
             by.run();
@@ -4808,6 +5044,24 @@ public final class ProgramGenerator {
     /** 積んだ {@link Decimal} を数値項目へ切り捨てて書き込む命令。 */
     private Runnable planStore(DataReference target, Runnable value, Origin origin) {
         return planStore(target, value, "TRUNCATION", origin);
+    }
+
+    /** 受取項目が浮動小数点でも固定小数点でもよい格納。 */
+    private Runnable planReceive(DataReference target, Runnable value, String rounding, Origin origin) {
+        return isFloating(target) ? planStoreFloat(target, value, origin)
+                : planStore(target, value, rounding, origin);
+    }
+
+    /** 積んだ 2 つの値を、長形式の浮動小数点で計算する命令。 */
+    private void emitFloatOperator(char operator) {
+        push(operator);
+        run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "floatOperate",
+                "(" + DECIMAL + DECIMAL + "I)" + DECIMAL, false);
+    }
+
+    private static boolean isFloating(Statement.Arithmetic statement) {
+        return statement.operands().stream().anyMatch(ProgramGenerator::isFloating)
+                || statement.targets().stream().anyMatch(target -> isFloating(target.reference()));
     }
 
     /** 積んだ {@link Decimal} を浮動小数点項目へ書き込む命令。 */
@@ -4833,24 +5087,36 @@ public final class ProgramGenerator {
     }
 
     private static boolean isFloating(Operand operand) {
-        return operand instanceof Operand.Reference reference && isFloating(reference.reference());
+        // 指数つきの定数と、浮動小数点を返す関数も浮動小数点の被演算子である
+        return operand instanceof Operand.Reference reference && isFloating(reference.reference())
+                || operand instanceof Operand.Literal literal
+                        && literal.value() instanceof LiteralValue.Number number
+                        && number.source().toUpperCase(java.util.Locale.ROOT).indexOf('E') >= 0
+                || operand instanceof Operand.Function function
+                        && function.returns().isNumeric() && function.intrinsic().isFloatingOperand();
     }
 
     private static boolean hasFloating(Expression expression) {
         return switch (expression) {
             case Expression.Value value -> isFloating(value.operand());
             case Expression.Negate negate -> hasFloating(negate.operand());
-            case Expression.Binary binary -> hasFloating(binary.left()) || hasFloating(binary.right());
+            case Expression.Binary binary -> hasFloating(binary.left()) || hasFloating(binary.right())
+                    // 指数が整数でないべき乗は、浮動小数点で計算する
+                    || binary.operator() == Expression.Operator.POWER && hasDecimals(binary.right());
         };
     }
 
-    private static boolean hasDivisionOrPower(Expression expression) {
+    private static boolean hasDecimals(Expression expression) {
         return switch (expression) {
-            case Expression.Value ignored -> false;
-            case Expression.Negate negate -> hasDivisionOrPower(negate.operand());
+            case Expression.Value value -> value.operand() instanceof Operand.Literal literal
+                    && literal.value() instanceof LiteralValue.Number number
+                    && number.value().toBigDecimal().scale() > 0
+                    || value.operand() instanceof Operand.Reference reference
+                    && reference.reference().item().picture() != null
+                    && reference.reference().item().picture().scale() > 0;
+            case Expression.Negate negate -> hasDecimals(negate.operand());
             case Expression.Binary binary -> binary.operator() == Expression.Operator.DIVIDE
-                    || binary.operator() == Expression.Operator.POWER
-                    || hasDivisionOrPower(binary.left()) || hasDivisionOrPower(binary.right());
+                    || hasDecimals(binary.left()) || hasDecimals(binary.right());
         };
     }
 
@@ -4862,8 +5128,11 @@ public final class ProgramGenerator {
         }
         Runnable offset = planAddress(target, origin);
         DataItem item = target.item();
-        if (offset == null || item.picture() == null) {
+        if (offset == null) {
             return null;
+        }
+        if (isFloating(target)) {
+            return planStoreFloat(target, value, origin);
         }
         if (DataCategory.of(target) == DataCategory.NUMERIC_EDITED) {
             return planStoreEdited(item, value, offset, rounding);
@@ -5076,9 +5345,14 @@ public final class ProgramGenerator {
         if (!relation.numeric() && isNationalRelation(relation)) {
             return planNationalComparison(relation);
         }
+        boolean floating = relation.numeric()
+                && (hasFloating(relation.left()) || hasFloating(relation.right()));
         if (relation.numeric()) {
+            boolean enclosing = floatingArithmetic;
+            floatingArithmetic = floating;
             left = planComparisonSide(relation.left(), relation.origin());
             right = planComparisonSide(relation.right(), relation.origin());
+            floatingArithmetic = enclosing;
         } else {
             // 英数字の比較に式は書けない。四則の相手は数値しかない。
             // 数字の被演算子は<b>同じ大きさの英数字項目へ移したものとして</b>比べる
@@ -5096,7 +5370,7 @@ public final class ProgramGenerator {
             left.run();
             right.run();
             if (relation.numeric()) {
-                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "compareNumeric",
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, floating ? "compareFloat" : "compareNumeric",
                         "(" + DECIMAL + DECIMAL + ")I", false);
             } else {
                 emitAlphanumericComparison();
@@ -7089,9 +7363,9 @@ public final class ProgramGenerator {
         // 英数字へ移せば "200" である
         int scalingZeros = scalingZerosOf(item);
         if (DataCategory.of(reference) != DataCategory.NUMERIC_INTEGER
-                || (item.usage() != null && item.usage() != Usage.DISPLAY)
                 || item.picture() == null
-                || (!item.picture().signPosition().isSigned() && scalingZeros == 0)) {
+                || ((item.usage() == null || item.usage() == Usage.DISPLAY)
+                    && !item.picture().signPosition().isSigned() && scalingZeros == 0)) {
             // 符号は PICTURE の S が決める。SIGN IS 句は<b>持ち方</b>を変えるだけである
             return planSourceBytes(source, origin, targetLength);
         }
@@ -7167,7 +7441,7 @@ public final class ProgramGenerator {
             }
             return;
         }
-        if (isFloating(move.source()) && !zeusCompatibility) {
+        if (isFloating(move.source())) {
             // 浮動小数点から固定小数点への変換は、受取項目の最下位の桁で丸める
             // (Enterprise COBOL Programming Guide「Conversions and precision」、暫定判断 P-127)
             Runnable store = planStore(target.reference(), source, "NEAREST_AWAY_FROM_ZERO", move.origin());
@@ -7191,17 +7465,22 @@ public final class ProgramGenerator {
 
     private void planEditedMove(Statement.Move move, Statement.Move.Target target,
                                 Runnable offset, List<Runnable> body) {
-        if (isFloating(move.source())) {
-            report(move.origin(), "MOVE of a floating-point item to a numeric-edited item is not supported yet");
-            return;
-        }
         Runnable source = planSourceDecimal(move.source(), move.origin());
         if (source == null) {
             return;
         }
-        String field = pictureConstant(target.reference().item().picture());
+        Picture edited = target.reference().item().picture();
+        boolean round = isFloating(move.source()) && !edited.isExternalFloating();
+        String field = pictureConstant(edited);
         body.add(() -> {
             source.run();
+            if (round) {
+                // 固定小数点へ移すときと同じく、受取項目の最下位の桁で丸める
+                push(edited.scale());
+                loadRounding("NEAREST_AWAY_FROM_ZERO");
+                run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Type.getInternalName(Decimal.class), "rescale",
+                        "(I" + Type.getDescriptor(CobolRounding.class) + ")" + DECIMAL, false);
+            }
             run.visitFieldInsn(Opcodes.GETSTATIC, internal, field, PICTURE);
             offset.run();
             loadCodePage();
@@ -7231,11 +7510,13 @@ public final class ProgramGenerator {
         IntermediateDigits digits = IntermediateDigits.of(
                 statement.value(), statement.targets(), arithmeticDigits);
         IntermediateDigits enclosing = statementDigits;
+        boolean enclosingFloating = floatingArithmetic;
         statementDigits = digits;
         try {
             planCompute(statement, digits, body);
         } finally {
             statementDigits = enclosing;
+            floatingArithmetic = enclosingFloating;
         }
     }
 
@@ -7243,19 +7524,8 @@ public final class ProgramGenerator {
                              List<Runnable> body) {
         boolean floating = hasFloating(statement.value())
                 || statement.targets().stream().anyMatch(target -> isFloating(target.reference()));
-        if (hasFloating(statement.value()) && hasDivisionOrPower(statement.value())) {
-            // 浮動小数点の<b>被演算子</b>を割ったりべき乗したりするときは断る。中間結果の精度が
-            // 10 進と食い違う。受取側だけが浮動小数点なら、式は固定小数点の規則で評価して
-            // 最後に浮動小数点へ入れる。以前はこれも断っていた (ZCVS の ZA121A。検査は
-            // 10 の -9 乗の幅で判定しており、桁の違いは問うていない。覚え書き 5)
-            report(statement.origin(),
-                    "COMPUTE with floating-point items supports only +, - and * yet (P-127)");
-            return;
-        }
-        if (floating && statement.isChecked()) {
-            report(statement.origin(), "ON SIZE ERROR with floating-point items is not supported yet");
-            return;
-        }
+        // 被演算子か受取項目に浮動小数点があれば、式の全体を浮動小数点で評価する (P-127)
+        floatingArithmetic = floating;
         Runnable value = planExpression(statement.value(), digits, statement.origin());
         if (value == null) {
             return;
@@ -7264,7 +7534,7 @@ public final class ProgramGenerator {
             planCheckedCompute(statement, value, body);
             return;
         }
-        boolean floatingOperand = hasFloating(statement.value());
+        boolean floatingOperand = floating;
         int slot = nextLocal++;
         List<Runnable> stores = new ArrayList<>();
         for (Statement.Arithmetic.Target target : statement.targets()) {
@@ -7306,6 +7576,7 @@ public final class ProgramGenerator {
             }
             stores.add(store);
         }
+        floatingArithmetic = false;
         List<Runnable> onError = planStatements(statement.sizeError().onError());
         List<Runnable> otherwise = planStatements(statement.sizeError().otherwise());
 
@@ -7356,10 +7627,24 @@ public final class ProgramGenerator {
                                       Origin origin) {
         Runnable offset = planAddress(target.reference(), origin);
         DataItem item = target.reference().item();
+        if (offset != null && isFloating(target.reference())) {
+            return () -> {
+                Label done = new Label();
+                run.visitVarInsn(Opcodes.ALOAD, slot);
+                offset.run();
+                push(item.length());
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "storeFloatChecked",
+                        "(" + DECIMAL + "L" + STORAGE + ";II)Z", false);
+                run.visitJumpInsn(Opcodes.IFEQ, done);
+                run.visitInsn(Opcodes.ICONST_1);
+                run.visitVarInsn(Opcodes.ISTORE, flag);
+                run.visitLabel(done);
+            };
+        }
         if (offset == null || item.picture() == null) {
             return null;
         }
-        String rounding = target.rounded() ? "NEAREST_AWAY_FROM_ZERO" : "TRUNCATION";
+        String rounding = target.rounded() || floatingArithmetic ? "NEAREST_AWAY_FROM_ZERO" : "TRUNCATION";
         boolean edited = DataCategory.of(target.reference()) == DataCategory.NUMERIC_EDITED;
         String field = edited
                 ? pictureConstant(item.picture())
@@ -7416,6 +7701,20 @@ public final class ProgramGenerator {
         Runnable right = planExpression(binary.right(), digits, origin);
         if (left == null || right == null) {
             return null;
+        }
+        if (floatingArithmetic) {
+            char operator = switch (binary.operator()) {
+                case ADD -> '+';
+                case SUBTRACT -> '-';
+                case MULTIPLY -> '*';
+                case DIVIDE -> '/';
+                case POWER -> '^';
+            };
+            return () -> {
+                left.run();
+                right.run();
+                emitFloatOperator(operator);
+            };
         }
         int scale = digits.of(expression).scale();
         if (binary.operator() == Expression.Operator.DIVIDE) {
@@ -7474,6 +7773,8 @@ public final class ProgramGenerator {
     private void planArithmetic(Statement.Arithmetic statement, List<Runnable> body) {
         // 被演算子に組み込み関数を書けるので、その引数にも文全体の dmax を渡す
         IntermediateDigits enclosing = statementDigits;
+        boolean enclosingFloating = floatingArithmetic;
+        floatingArithmetic = isFloating(statement);
         statementDigits = IntermediateDigits.of(
                 new Expression.Value(statement.operands().get(0)), statement.targets(),
                 arithmeticDigits);
@@ -7491,6 +7792,7 @@ public final class ProgramGenerator {
                 planArithmeticBody(statement, body);
             }
         } finally {
+            floatingArithmetic = enclosingFloating;
             statementDigits = enclosing;
         }
     }
@@ -7513,12 +7815,6 @@ public final class ProgramGenerator {
     }
 
     private void planArithmeticBody(Statement.Arithmetic statement, List<Runnable> body) {
-        if (statement.operands().stream().anyMatch(ProgramGenerator::isFloating)
-                || statement.targets().stream().anyMatch(target -> isFloating(target.reference()))) {
-            report(statement.origin(),
-                    "ADD / SUBTRACT / MULTIPLY / DIVIDE with floating-point items is not supported yet; use COMPUTE");
-            return;
-        }
         if (statement.isChecked()) {
             planCheckedArithmetic(statement, body);
             return;
@@ -7529,11 +7825,8 @@ public final class ProgramGenerator {
         }
         for (Statement.Arithmetic.Target target : statement.targets()) {
             DataItem item = target.reference().item();
-            if (item.picture() == null) {
-                return;
-            }
-            int scale = item.picture().scale();
-            String rounding = target.rounded() ? "NEAREST_AWAY_FROM_ZERO" : "TRUNCATION";
+            int scale = item.picture() == null ? 0 : item.picture().scale();
+            String rounding = target.rounded() || floatingArithmetic ? "NEAREST_AWAY_FROM_ZERO" : "TRUNCATION";
 
             List<Runnable> value = new ArrayList<>();
             if (statement.accumulate() != null) {
@@ -7546,10 +7839,10 @@ public final class ProgramGenerator {
             }
             planFold(statement, slots, value, scale, rounding);
             if (statement.accumulate() != null) {
-                value.add(() -> emitOperator(statement.accumulate(), scale, rounding));
+                value.add(operatorOf(statement.accumulate(), scale, rounding));
             }
 
-            Runnable store = planStore(target.reference(), () -> value.forEach(Runnable::run),
+            Runnable store = planReceive(target.reference(), () -> value.forEach(Runnable::run),
                     rounding, statement.origin());
             if (store == null) {
                 return;
@@ -7565,6 +7858,9 @@ public final class ProgramGenerator {
      * ここへ来ることは意味解析が防いでいる。
      */
     private Runnable planReadReceiver(DataReference reference, Origin origin) {
+        if (isFloating(reference)) {
+            return planSourceDecimal(new Operand.Reference(reference), origin);
+        }
         Runnable offset = planAddress(reference, origin);
         String field = numericItemConstant(reference.item(), origin);
         if (offset == null || field == null) {
@@ -7603,6 +7899,7 @@ public final class ProgramGenerator {
             }
             perTarget.add(planned);
         }
+        floatingArithmetic = false;
         planSizeErrorBranch(perTarget, statement.sizeError(), flag, body);
     }
 
@@ -7648,6 +7945,13 @@ public final class ProgramGenerator {
         Runnable dividend = planSourceDecimal(statement.dividend(), statement.origin());
         Runnable divisor = planSourceDecimal(statement.divisor(), statement.origin());
         Picture quotientPicture = statement.quotient().reference().item().picture();
+        if (isFloating(statement.dividend()) || isFloating(statement.divisor())
+                || isFloating(statement.quotient().reference())
+                || isFloating(statement.remainder().reference())) {
+            // Language Reference "DIVIDE statement": REMAINDER の書き方に浮動小数点は書けない
+            report(statement.origin(), "DIVIDE ... REMAINDER does not allow floating-point items");
+            return;
+        }
         if (dividend == null || divisor == null || quotientPicture == null) {
             return;
         }
@@ -7782,11 +8086,8 @@ public final class ProgramGenerator {
                                        Statement.Arithmetic.Target target, int flag,
                                        List<Integer> slots) {
         DataItem item = target.reference().item();
-        if (item.picture() == null) {
-            return null;
-        }
-        int scale = item.picture().scale();
-        String rounding = target.rounded() ? "NEAREST_AWAY_FROM_ZERO" : "TRUNCATION";
+        int scale = item.picture() == null ? 0 : item.picture().scale();
+        String rounding = target.rounded() || floatingArithmetic ? "NEAREST_AWAY_FROM_ZERO" : "TRUNCATION";
         Runnable read = statement.accumulate() == null
                 ? () -> { }
                 : planReadReceiver(target.reference(), statement.origin());
@@ -7800,6 +8101,8 @@ public final class ProgramGenerator {
         }
 
         int folded = nextLocal++;
+        Runnable fold = operatorOf(statement.fold(), scale, rounding);
+        Runnable accumulate = operatorOf(statement.accumulate(), scale, rounding);
         boolean foldDivides = statement.fold() == Statement.Arithmetic.Operator.DIVIDE;
         boolean accumulateDivides =
                 statement.accumulate() == Statement.Arithmetic.Operator.DIVIDE;
@@ -7816,7 +8119,7 @@ public final class ProgramGenerator {
             for (int i = 0; i < slots.size(); i++) {
                 run.visitVarInsn(Opcodes.ALOAD, slots.get(i));
                 if (i > 0) {
-                    emitOperator(statement.fold(), scale, rounding);
+                    fold.run();
                 }
             }
             run.visitVarInsn(Opcodes.ASTORE, folded);
@@ -7827,7 +8130,7 @@ public final class ProgramGenerator {
             if (statement.accumulate() != null) {
                 read.run();
                 run.visitVarInsn(Opcodes.ALOAD, folded);
-                emitOperator(statement.accumulate(), scale, rounding);
+                accumulate.run();
             } else {
                 run.visitVarInsn(Opcodes.ALOAD, folded);
             }
@@ -7890,9 +8193,23 @@ public final class ProgramGenerator {
             int slot = slots.get(i);
             value.add(() -> run.visitVarInsn(Opcodes.ALOAD, slot));
             if (i > 0) {
-                value.add(() -> emitOperator(statement.fold(), scale, rounding));
+                value.add(operatorOf(statement.fold(), scale, rounding));
             }
         }
+    }
+
+    /** 2 項演算の命令。浮動小数点で評価するかは、出すときでなく<b>組み立てるとき</b>に決める。 */
+    private Runnable operatorOf(Statement.Arithmetic.Operator operator, int scale, String rounding) {
+        if (!floatingArithmetic || operator == null) {
+            return () -> emitOperator(operator, scale, rounding);
+        }
+        char symbol = switch (operator) {
+            case ADD -> '+';
+            case SUBTRACT -> '-';
+            case MULTIPLY -> '*';
+            case DIVIDE -> '/';
+        };
+        return () -> emitFloatOperator(symbol);
     }
 
     private void emitOperator(Statement.Arithmetic.Operator operator, int scale, String rounding) {
@@ -8153,6 +8470,27 @@ public final class ProgramGenerator {
                 run.visitVarInsn(Opcodes.ALOAD, 2);
                 name.run();
                 run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "setEntry", descriptor, false);
+            });
+        }
+    }
+
+    /** SET POINTER UP BY / DOWN BY。POINTER の 4 byte を番地として進める。 */
+    private void planStepPointer(Statement.StepPointer statement, List<Runnable> body) {
+        Runnable amount = planSourceDecimal(statement.amount(), statement.origin());
+        if (amount == null) {
+            return;
+        }
+        for (DataReference pointer : statement.pointers()) {
+            Runnable target = planAddress(pointer, statement.origin());
+            if (target == null) {
+                return;
+            }
+            body.add(() -> {
+                target.run();
+                amount.run();
+                push(statement.down() ? 1 : 0);
+                run.visitMethodInsn(Opcodes.INVOKESTATIC, OPS, "stepPointer",
+                        "(L" + STORAGE + ";I" + DECIMAL + "I)V", false);
             });
         }
     }

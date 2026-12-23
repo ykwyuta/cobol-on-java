@@ -13,9 +13,8 @@ import dev.cobolonjava.runtime.sort.SortWork;
 import dev.cobolonjava.runtime.storage.DataView;
 import dev.cobolonjava.runtime.storage.Storage;
 import java.io.ByteArrayOutputStream;
-import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.math.RoundingMode;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -23,6 +22,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -56,6 +56,10 @@ public final class Dfsort extends UtilityProgram {
     private static final String SORTIN = "SORTIN";
     /** 整列の出力。 */
     private static final String SORTOUT = "SORTOUT";
+    /** 記号の定義。 */
+    private static final String SYMNAMES = "SYMNAMES";
+    /** 記号から来た形の印。 */
+    private static final String MARK = "~";
 
     /** ふるい分けの 1 つ。 */
     private sealed interface Test {
@@ -109,10 +113,16 @@ public final class Dfsort extends UtilityProgram {
     private record Between(SortField left, String relation, SortField right) implements Test {
         @Override
         public boolean holds(byte[] record, CodePage codePage) {
-            int order = left.format() == SortField.Format.CH || left.format() == SortField.Format.BI
-                    ? SortField.compareBytes(left.slice(record, codePage), right.slice(record, codePage))
-                    : left.number(record, codePage)
-                            .compareTo(right.number(record, codePage));
+            int order;
+            if (left.format() == SortField.Format.CH) {
+                // 短いほうを空白で埋めて比べる
+                int width = Math.max(left.length(), right.length());
+                order = SortField.compareBytes(
+                        SortField.padded(left.slice(record, codePage), width, codePage.space()),
+                        SortField.padded(right.slice(record, codePage), width, codePage.space()));
+            } else {
+                order = left.number(record, codePage).compareTo(right.number(record, codePage));
+            }
             return relates(order, relation);
         }
     }
@@ -126,11 +136,13 @@ public final class Dfsort extends UtilityProgram {
      * @param lines 1 頁に入るレコードの数。{@code 0} なら頁で切らない
      */
     private record Report(List<String> header1, List<String> trailer1,
-                          List<String> header2, List<String> trailer2, int lines) {
+                          List<String> header2, List<String> trailer2, int lines,
+                          boolean removeCc) {
 
-        /** 何も書かれていなければ、行を足す仕事そのものが無い。 */
+        /** {@code LINES} だけでも帳票である。制御文字の桁が付く。 */
         boolean empty() {
-            return header1 == null && trailer1 == null && header2 == null && trailer2 == null;
+            return header1 == null && trailer1 == null && header2 == null && trailer2 == null
+                    && lines <= 0;
         }
     }
 
@@ -171,14 +183,35 @@ public final class Dfsort extends UtilityProgram {
     private List<SortField> sumFields;
     /** {@code SUM FIELDS=NONE}。 */
     private boolean sumNone;
+    /** あふれたことを報せたか。報せるのは 1 度だけである。 */
+    private boolean overflowed;
     /** 制御文に {@code SORT} も {@code MERGE} も書かれていたか。 */
     private boolean stated;
+    private final Map<String, String> symbols = new HashMap<>();
+    private final boolean copyByDefault;
+
+    public Dfsort() {
+        this(false);
+    }
+
+    /**
+     * @param copyByDefault {@code SORT} も {@code MERGE} も書かれていなければ写すか。
+     *     {@code ICETOOL} の {@code COPY} は {@code OPTION COPY} を渡して呼ぶ
+     */
+    Dfsort(boolean copyByDefault) {
+        this.copyByDefault = copyByDefault;
+    }
 
     @Override
     public void run(Storage storage, ProgramContext context, DataView[] arguments) {
         CodePage codePage = context.codePage();
+        readSymbols(context);
         for (String statement : statements(control(context, SYSIN))) {
             parse(statement, codePage);
+        }
+        if (copyByDefault && !stated) {
+            copying = true;
+            stated = true;
         }
         print(context, "ICE143I 0 BLOCKSET " + (merging ? "MERGE" : "SORT")
                 + " TECHNIQUE SELECTED");
@@ -252,10 +285,36 @@ public final class Dfsort extends UtilityProgram {
             return records;
         }
         if (attributes.format() == RecordFormat.VARIABLE) {
-            fail("ICE000I " + verb + " ON A VARIABLE LENGTH DATA SET IS NOT SUPPORTED YET");
-            return records;
+            if (!keepsLength(items)) {
+                fail("ICE000I " + verb + " MUST START WITH THE RECORD DESCRIPTOR WORD (1,4)");
+                return records;
+            }
+            List<byte[]> out = new ArrayList<>();
+            for (byte[] record : records) {
+                byte[] built = build(record, items, true, codePage);
+                if (built == null) {
+                    return records;
+                }
+                // 先頭の 4 バイトは長さである。組み直せば変わる
+                built[0] = (byte) (built.length >> 8);
+                built[1] = (byte) built.length;
+                built[2] = 0;
+                built[3] = 0;
+                out.add(built);
+            }
+            return out;
         }
         return rebuilt(records, items, codePage);
+    }
+
+    /** 可変長の組み直しは、長さの 4 バイトから始まっていなければならない。 */
+    private static boolean keepsLength(List<String> items) {
+        if (items.isEmpty()) {
+            return false;
+        }
+        String first = items.get(0).trim();
+        first = first.startsWith("1:") ? first.substring(2).trim() : first;
+        return first.equals("1") && (items.size() == 1 || number(items.get(1).trim(), 0) >= 4);
     }
 
     /**
@@ -296,7 +355,7 @@ public final class Dfsort extends UtilityProgram {
             }
             List<byte[]> chosen = new ArrayList<>();
             for (int i = 0; i < records.size(); i++) {
-                if (!taken[i]) {
+                if (!taken[i] && within(file, i + 1)) {
                     chosen.add(records.get(i));
                 }
             }
@@ -313,7 +372,11 @@ public final class Dfsort extends UtilityProgram {
                 split(context, file, chosen, attributes, rebuilt);
                 continue;
             }
-            List<byte[]> lines = decorated(chosen, file.report(), codePage);
+            if (!file.report().empty() && attributes.format() == RecordFormat.VARIABLE) {
+                fail("ICE000I A REPORT OF VARIABLE LENGTH RECORDS IS NOT SUPPORTED YET");
+                return;
+            }
+            List<byte[]> lines = decorated(selected.get(file), chosen, file.report(), codePage);
             if (highest != 0) {
                 return;
             }
@@ -353,57 +416,78 @@ public final class Dfsort extends UtilityProgram {
     }
 
     /**
-     * 見出しと末尾を付ける (要件 FR-137、暫定判断 P-047 の解消)。
+     * 見出しと合計を付ける。
      *
-     * <p>整列の出力はそのまま報告書として印刷されることが多い。末尾の合計は<b>その上に
-     * 並んだレコードから数えたもの</b>でなければならず、それが正しいのは同じ通り道が
-     * 両方を作っているからである。合計を別のステップで数え直すと、間にふるいが 1 つ
-     * 入っただけで合わなくなる。
+     * <p>{@code HEADER1} と {@code TRAILER1} は<b>それだけで 1 頁</b>になり、
+     * {@code HEADER2} と {@code TRAILER2} は明細の頁ごとに付く。1 頁の行数は {@code LINES}
+     * (書かなければ 60) で、頁の見出しと合計の行もその中に入る。
      *
-     * <p>{@code HEADER1} / {@code TRAILER1} はデータセット全体を囲み、
-     * {@code HEADER2} / {@code TRAILER2} は {@code LINES=n} で切った頁ごとに付く。
-     * だから {@code TRAILER1} の合計は全体、{@code TRAILER2} の合計は頁の分になる。
+     * <p>行の先頭には <b>ANSI の制御文字</b>が 1 バイト付く。見出しの 1 行目が改頁の
+     * {@code 1}、ほかは空白である。{@code REMOVECC} を書けば付かない。
+     *
+     * @param input 選ばれたレコード。見出しと合計はこちらを見る
+     * @param data 組み直したあとの明細
      */
-    private List<byte[]> decorated(List<byte[]> records, Report report, CodePage codePage) {
+    private List<byte[]> decorated(List<byte[]> input, List<byte[]> data, Report report,
+                                   CodePage codePage) {
         if (report.empty()) {
-            return records;
+            return data;
         }
+        byte eject = codePage.encode("1")[0];
+        byte blank = codePage.space();
         List<byte[]> out = new ArrayList<>();
         int page = 1;
         if (report.header1() != null) {
-            out.add(reportLine(report.header1(), records, page, codePage));
-        }
-        int depth = report.lines() > 0 ? report.lines() : Math.max(records.size(), 1);
-        for (int at = 0; at < records.size(); at += depth) {
-            List<byte[]> onPage = records.subList(at, Math.min(at + depth, records.size()));
-            if (report.header2() != null) {
-                out.add(reportLine(report.header2(), onPage, page, codePage));
-            }
-            out.addAll(onPage);
-            if (report.trailer2() != null) {
-                out.add(reportLine(report.trailer2(), onPage, page, codePage));
-            }
+            put(out, reportLines(report.header1(), input, page, codePage), eject, blank);
             page++;
         }
-        if (report.trailer1() != null) {
-            out.add(reportLine(report.trailer1(), records, page, codePage));
+        int depth = (report.lines() > 0 ? report.lines() : 60)
+                - reportLines(report.header2(), input, 0, codePage).size()
+                - reportLines(report.trailer2(), input, 0, codePage).size();
+        depth = Math.max(depth, 1);
+        boolean paged = report.header2() != null || report.trailer2() != null;
+        for (int at = 0; at < data.size() || (at == 0 && paged); at += depth) {
+            int end = Math.min(at + depth, data.size());
+            List<byte[]> onPage = input.subList(at, end);
+            put(out, reportLines(report.header2(), onPage, page, codePage), eject, blank);
+            put(out, data.subList(at, end), blank, blank);
+            put(out, reportLines(report.trailer2(), onPage, page, codePage), blank, blank);
+            page++;
+        }
+        put(out, reportLines(report.trailer1(), input, page, codePage), eject, blank);
+        if (report.removeCc()) {
+            out.replaceAll(line -> Arrays.copyOfRange(line, 1, line.length));
         }
         return out;
     }
 
+    /** 制御文字を付けて足す。 */
+    private static void put(List<byte[]> out, List<byte[]> lines, byte first, byte rest) {
+        for (int i = 0; i < lines.size(); i++) {
+            byte[] line = lines.get(i);
+            byte[] printed = new byte[line.length + 1];
+            printed[0] = i == 0 ? first : rest;
+            System.arraycopy(line, 0, printed, 1, line.length);
+            out.add(printed);
+        }
+    }
+
     /**
-     * 見出しか末尾の 1 行を組む。
+     * 見出しか合計の行を作る。{@code n/} で行を改める。
      *
-     * @param scope 数えるレコード。{@code TRAILER1} なら全体、{@code TRAILER2} なら頁の分
+     * @param items 書かれていなければ {@code null}
      */
-    private byte[] reportLine(List<String> items, List<byte[]> scope, int page,
-                              CodePage codePage) {
+    private List<byte[]> reportLines(List<String> items, List<byte[]> scope, int page,
+                                     CodePage codePage) {
+        List<byte[]> out = new ArrayList<>();
+        if (items == null) {
+            return out;
+        }
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        for (String written : items) {
-            String item = written.trim();
+        for (int i = 0; i < items.size(); i++) {
+            String item = items.get(i).trim();
             int colon = item.indexOf(':');
             if (colon > 0 && digitsOnly(item.substring(0, colon))) {
-                // 桁を言ってから中身を書く。p: だけで終わってもよい
                 while (buffer.size() < number(item.substring(0, colon), 1) - 1) {
                     buffer.write(codePage.space());
                 }
@@ -412,13 +496,34 @@ public final class Dfsort extends UtilityProgram {
             if (item.isEmpty()) {
                 continue;
             }
+            if (item.matches("[0-9]*/+")) {
+                String count = item.replace("/", "");
+                int times = count.isEmpty() ? item.length() : number(count, 1);
+                for (int n = 0; n < times; n++) {
+                    out.add(buffer.toByteArray());
+                    buffer.reset();
+                }
+                continue;
+            }
+            if (digitsOnly(item) && i + 1 < items.size() && digitsOnly(items.get(i + 1).trim())) {
+                // 場所だけを書けば、最初のレコードのその場所がそのまま出る
+                int length = number(items.get(++i).trim(), 0);
+                if (i + 1 < items.size() && items.get(i + 1).startsWith(MARK)) {
+                    i++;
+                }
+                byte[] first = scope.isEmpty() ? new byte[0] : scope.get(0);
+                buffer.writeBytes(SortField.slice(first, number(item, 1) - 1, length,
+                        codePage.space()));
+                continue;
+            }
             byte[] bytes = reportItem(item, scope, page, codePage);
             if (bytes == null) {
-                return new byte[0];
+                return out;
             }
             buffer.writeBytes(bytes);
         }
-        return buffer.toByteArray();
+        out.add(buffer.toByteArray());
+        return out;
     }
 
     /**
@@ -432,7 +537,7 @@ public final class Dfsort extends UtilityProgram {
             return quoted;
         }
         char last = item.charAt(item.length() - 1);
-        if ((last == 'X' || last == 'Z') && digitsOnly(item.substring(0, item.length() - 1))) {
+        if ((last == 'X' || last == 'Z') && item.matches("[0-9]*[XZ]")) {
             int count = number(item.substring(0, item.length() - 1), 1);
             byte[] out = new byte[count];
             Arrays.fill(out, last == 'X' ? codePage.space() : (byte) 0);
@@ -448,20 +553,30 @@ public final class Dfsort extends UtilityProgram {
         }
         String key = JclOperands.key(item).toUpperCase(Locale.ROOT);
         String value = JclOperands.value(item);
+        if (key.startsWith("&")) {
+            // PAGE と &PAGE は同じものである
+            key = key.substring(1);
+        }
+        if (key.equals("TOT")) {
+            key = "TOTAL";
+        }
         if (key.equals("TOTAL") || key.equals("MIN") || key.equals("MAX") || key.equals("AVG")) {
             return summary(key, value, scope, codePage);
         }
-        if (key.equals("COUNT") && !value.isBlank()) {
-            // COUNT=(M11,LENGTH=4) や COUNT=(EDIT=(IIT)) のように書き方を言える。以前は書き方を
-            // 読まずに件数だけを出しており、黙って違う幅の行を作っていた
-            return changed(Decimal.of(scope.size(), 0), null,
+        if (!value.isBlank() && (key.equals("PAGE") || key.matches("COUNT([+-][0-9]{1,3})?"))) {
+            long base = page;
+            if (key.startsWith("COUNT")) {
+                base = scope.size() + (key.length() > 5 ? Long.parseLong(key.substring(5)) : 0);
+            }
+            return changed(BigInteger.valueOf(base), 15,
                     JclOperands.split(JclOperands.unwrap(value)), codePage);
         }
-        String text = switch (key) {
-            case "&PAGE" -> String.valueOf(page);
-            case "&DATE" -> LocalDate.now().format(DateTimeFormatter.ofPattern("MM/dd/yy"));
-            case "&TIME" -> LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
-            case "COUNT" -> String.valueOf(scope.size());
+        String text = !value.isBlank() ? null : switch (key) {
+            case "PAGE" -> String.format("%6d", page);
+            case "DATE" -> LocalDate.now().format(DateTimeFormatter.ofPattern("MM/dd/yy"));
+            case "TIME" -> LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
+            case "COUNT" -> String.format("%8d", scope.size());
+            case "COUNT15" -> String.format("%15d", scope.size());
             default -> null;
         };
         if (text == null) {
@@ -508,33 +623,32 @@ public final class Dfsort extends UtilityProgram {
      * @return 場所が読めなければ {@code null}
      */
     private byte[] summary(String key, String value, List<byte[]> scope, CodePage codePage) {
-        List<String> parts = JclOperands.split(JclOperands.unwrap(value));
+        List<String> parts = itemsOf(value);
+        parts.replaceAll(part -> part.startsWith(MARK) ? part.substring(1) : part);
         SortField field = placeOf(parts);
-        if (field == null) {
+        if (field == null || field.format() == SortField.Format.CH) {
             fail("ICE000I OUTFIL HEADER AND TRAILER ITEM IS NOT SUPPORTED YET: "
                     + key + "=" + value);
             return null;
         }
         List<String> decorations = parts.subList(Math.min(3, parts.size()), parts.size());
-        BigDecimal total = BigDecimal.ZERO;
-        BigDecimal least = null;
-        BigDecimal most = null;
+        BigInteger total = BigInteger.ZERO;
+        BigInteger least = null;
+        BigInteger most = null;
         for (byte[] record : scope) {
-            BigDecimal each = field.number(record, codePage).toBigDecimal();
+            BigInteger each = field.exact(record, codePage);
             total = total.add(each);
-            least = least == null || each.compareTo(least) < 0 ? each : least;
-            most = most == null || each.compareTo(most) > 0 ? each : most;
+            least = least == null ? each : least.min(each);
+            most = most == null ? each : most.max(each);
         }
-        BigDecimal answer = scope.isEmpty() ? BigDecimal.ZERO : switch (key) {
+        BigInteger answer = scope.isEmpty() ? BigInteger.ZERO : switch (key) {
             case "TOTAL" -> total;
             case "MIN" -> least;
             case "MAX" -> most;
-            default -> total.divide(BigDecimal.valueOf(scope.size()), 0, RoundingMode.DOWN);
+            default -> total.divide(BigInteger.valueOf(scope.size()));
         };
-        if (decorations.isEmpty()) {
-            return codePage.encode(answer.toPlainString());
-        }
-        return changed(Decimal.parse(answer.toPlainString()), field, decorations, codePage);
+        int digits = key.equals("TOTAL") ? field.totalDigits() : field.digits();
+        return changed(answer, digits, decorations, codePage);
     }
 
     /**
@@ -632,10 +746,8 @@ public final class Dfsort extends UtilityProgram {
         List<byte[]> out = new ArrayList<>();
         for (byte[] record : records) {
             byte[] previous = out.isEmpty() ? null : out.get(out.size() - 1);
-            if (previous != null && sameKey(previous, record, codePage)) {
-                if (!sumNone) {
-                    add(previous, record, codePage);
-                }
+            if (previous != null && sameKey(previous, record, codePage)
+                    && (sumNone || add(previous, record, codePage))) {
                 continue;
             }
             out.add(record.clone());
@@ -645,24 +757,41 @@ public final class Dfsort extends UtilityProgram {
 
     private boolean sameKey(byte[] left, byte[] right, CodePage codePage) {
         for (SortField field : sortFields) {
-            if (SortField.compareBytes(field.slice(left, codePage), field.slice(right, codePage)) != 0) {
+            if (field.compare(left, right, codePage) != 0) {
                 return false;
             }
         }
         return true;
     }
 
-    private void add(byte[] into, byte[] record, CodePage codePage) {
+    /**
+     * 足し込む。
+     *
+     * <p>あふれるときは<b>どの項目も足さず、2 本とも残す</b>。DFSORT の既定 ({@code OVFLO=RC0})
+     * であり、黙って上の桁を落とせば合計が違ってしまう。
+     *
+     * @return 足せたか
+     */
+    private boolean add(byte[] into, byte[] record, CodePage codePage) {
+        List<byte[]> totals = new ArrayList<>();
         for (SortField field : sumFields) {
-            Decimal total = field.number(into, codePage).add(field.number(record, codePage));
-            byte[] bytes = field.encode(total);
+            byte[] bytes = field.encode(
+                    field.exact(into, codePage).add(field.exact(record, codePage)), codePage);
             if (bytes == null) {
-                fail("ICE000I SUM CANNOT ADD FORMAT " + field.format());
-                return;
+                if (!overflowed) {
+                    note("ICE152I OVERFLOW DURING SUMMATION - RC=0");
+                    overflowed = true;
+                }
+                return false;
             }
-            System.arraycopy(bytes, 0, into, field.offset(),
-                    Math.min(bytes.length, into.length - field.offset()));
+            totals.add(bytes);
         }
+        for (int i = 0; i < totals.size(); i++) {
+            int offset = sumFields.get(i).offset();
+            byte[] bytes = totals.get(i);
+            System.arraycopy(bytes, 0, into, offset, Math.min(bytes.length, into.length - offset));
+        }
+        return true;
     }
 
     /** {@code OUTREC}。レコードを組み直す。 */
@@ -670,7 +799,7 @@ public final class Dfsort extends UtilityProgram {
         List<byte[]> out = new ArrayList<>();
         int width = 0;
         for (byte[] record : records) {
-            byte[] built = build(record, items, codePage);
+            byte[] built = build(record, items, false, codePage);
             if (built == null) {
                 return records;
             }
@@ -683,7 +812,8 @@ public final class Dfsort extends UtilityProgram {
         return out;
     }
 
-    private byte[] build(byte[] record, List<String> items, CodePage codePage) {
+    private byte[] build(byte[] record, List<String> items, boolean variable,
+                         CodePage codePage) {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         for (int i = 0; i < items.size(); i++) {
             String item = items.get(i).trim();
@@ -706,7 +836,7 @@ public final class Dfsort extends UtilityProgram {
                 return null;
             }
             char last = item.charAt(item.length() - 1);
-            if ((last == 'X' || last == 'Z') && digitsOnly(item.substring(0, item.length() - 1))) {
+            if ((last == 'X' || last == 'Z') && item.matches("[0-9]*[XZ]")) {
                 int count = item.length() == 1 ? 1 : number(item.substring(0, item.length() - 1), 1);
                 byte filler = last == 'X' ? codePage.space() : 0;
                 for (int n = 0; n < count; n++) {
@@ -714,14 +844,24 @@ public final class Dfsort extends UtilityProgram {
                 }
                 continue;
             }
-            if (item.length() > 2 && (item.charAt(0) == 'C' || item.charAt(0) == 'X')
-                    && item.charAt(1) == '\'') {
-                byte[] literal = literal(item, codePage);
+            if (item.matches("[0-9]*[CX]'.*'")) {
+                // 前に数を書けば、その回数だけ繰り返す
+                int start = item.replaceFirst("[CX]'.*", "").length();
+                byte[] literal = literal(item.substring(start), codePage);
                 if (literal == null) {
                     fail("ICE000I OUTREC LITERAL IS NOT VALID: " + item);
                     return null;
                 }
-                buffer.writeBytes(literal);
+                int times = start == 0 ? 1 : number(item.substring(0, start), 1);
+                for (int n = 0; n < times; n++) {
+                    buffer.writeBytes(literal);
+                }
+                continue;
+            }
+            if (variable && digitsOnly(item) && i + 1 == items.size()) {
+                // 可変長では位置だけを書ける。そこから終わりまでである
+                int from = Math.min(number(item, 1) - 1, record.length);
+                buffer.write(record, from, record.length - from);
                 continue;
             }
             if (digitsOnly(item) && i + 1 < items.size() && digitsOnly(items.get(i + 1).trim())) {
@@ -729,27 +869,31 @@ public final class Dfsort extends UtilityProgram {
                 int length = number(items.get(i + 1).trim(), 0);
                 i++;
                 SortField.Format format = null;
-                if (i + 1 < items.size() && SortField.formatOf(items.get(i + 1).trim()) != null) {
-                    format = SortField.formatOf(items.get(i + 1).trim());
-                    i++;
+                boolean symbol = false;
+                if (i + 1 < items.size()) {
+                    String text = items.get(i + 1).trim();
+                    symbol = text.startsWith(MARK);
+                    format = SortField.formatOf(symbol ? text.substring(1) : text);
+                    i += format == null ? 0 : 1;
                 }
                 List<String> decorations = new ArrayList<>();
                 while (i + 1 < items.size() && SortEdit.names(items.get(i + 1))) {
                     decorations.add(items.get(i + 1).trim());
                     i++;
                 }
-                if (decorations.isEmpty()) {
-                    // 形は書かれていてもよい。写すだけなので中身は変わらない
-                    buffer.writeBytes(SortField.slice(record, offset, length, codePage.space()));
-                    continue;
-                }
-                if (format == null) {
+                if (format == null && !decorations.isEmpty()) {
                     fail("ICE000I OUTREC NEEDS A FORMAT TO CHANGE A NUMBER: " + item);
                     return null;
                 }
+                // 形を書いた数は、直し方を書かなくても M0 で直る
+                if (format == null || (decorations.isEmpty()
+                        && (symbol || format == SortField.Format.CH))) {
+                    buffer.writeBytes(SortField.slice(record, offset, length, codePage.space()));
+                    continue;
+                }
                 SortField source = SortField.at(offset, length, format);
-                byte[] written = changed(source.number(record, codePage), source, decorations,
-                        codePage);
+                byte[] written = changed(source.exact(record, codePage), source.digits(),
+                        decorations, codePage);
                 if (written == null) {
                     return null;
                 }
@@ -770,20 +914,15 @@ public final class Dfsort extends UtilityProgram {
      *
      * @return 書き直し方が読めなければ {@code null}
      */
-    private byte[] changed(Decimal value, SortField source, List<String> decorations,
+    private byte[] changed(BigInteger value, int digits, List<String> decorations,
                            CodePage codePage) {
-        SortEdit edit = SortEdit.read(decorations);
-        if (edit == null || !edit.sound()) {
+        SortEdit edit = decorations.isEmpty() ? SortEdit.DEFAULT : SortEdit.read(decorations);
+        if (edit == null) {
             fail("ICE000I NUMBER FORMAT IS NOT SUPPORTED YET: "
                     + String.join(",", decorations));
             return null;
         }
-        byte[] written = edit.write(value, source, codePage);
-        if (written == null) {
-            fail("ICE000I NUMBER FORMAT IS NOT SUPPORTED YET: "
-                    + String.join(",", decorations));
-        }
-        return written;
+        return edit.write(value, digits, codePage);
     }
 
     private void write(ProgramContext context, String ddName, List<byte[]> records,
@@ -886,7 +1025,7 @@ public final class Dfsort extends UtilityProgram {
             copying = true;
             return;
         }
-        List<String> parts = JclOperands.split(JclOperands.unwrap(fields));
+        List<String> parts = listOf(fields);
         List<SortField> out = new ArrayList<>();
         int at = 0;
         while (at < parts.size()) {
@@ -931,7 +1070,7 @@ public final class Dfsort extends UtilityProgram {
             sumFields = List.of();
             return;
         }
-        List<String> parts = JclOperands.split(JclOperands.unwrap(fields));
+        List<String> parts = listOf(fields);
         List<SortField> out = new ArrayList<>();
         int at = 0;
         while (at < parts.size()) {
@@ -950,8 +1089,8 @@ public final class Dfsort extends UtilityProgram {
                 fail("ICE000I SUM FIELDS IS NOT VALID: " + fields);
                 return;
             }
-            if (kind == SortField.Format.CH) {
-                fail("ICE000I SUM CANNOT ADD FORMAT CH");
+            if (kind == SortField.Format.CH || kind.free()) {
+                fail("ICE000I SUM CANNOT ADD FORMAT " + kind);
                 return;
             }
             SortField field = SortField.at(position - 1, length, kind);
@@ -973,7 +1112,7 @@ public final class Dfsort extends UtilityProgram {
             fail("ICE000I " + verb + " NEEDS FIELDS OR BUILD");
             return null;
         }
-        return JclOperands.split(JclOperands.unwrap(fields));
+        return itemsOf(fields);
     }
 
     /**
@@ -1008,8 +1147,7 @@ public final class Dfsort extends UtilityProgram {
             }
         }
         if (dds.isEmpty()) {
-            fail("ICE000I OUTFIL NEEDS FNAMES OR FILES");
-            return;
+            dds.add(SORTOUT);
         }
         String format = operand(operands, "FORMAT");
         String written = operand(operands, "INCLUDE");
@@ -1022,7 +1160,7 @@ public final class Dfsort extends UtilityProgram {
         }
         List<String> built = fields == null
                 ? null
-                : JclOperands.split(JclOperands.unwrap(fields));
+                : itemsOf(fields);
         boolean save = hasWord(operands, "SAVE");
         if (save && (keep != null || drop != null)) {
             fail("ICE000I OUTFIL SAVE CANNOT BE COMBINED WITH INCLUDE OR OMIT");
@@ -1033,7 +1171,7 @@ public final class Dfsort extends UtilityProgram {
         int splitBy = hasWord(operands, "SPLIT") ? 1 : count(operands, "SPLITBY", 0);
         Report report = new Report(itemsIn(operands, "HEADER1"), itemsIn(operands, "TRAILER1"),
                 itemsIn(operands, "HEADER2"), itemsIn(operands, "TRAILER2"),
-                count(operands, "LINES", 0));
+                count(operands, "LINES", 0), hasWord(operands, "REMOVECC"));
         if (splitBy > 0 && !report.empty()) {
             fail("ICE000I OUTFIL SPLIT CANNOT BE COMBINED WITH A HEADER OR TRAILER");
             return;
@@ -1043,10 +1181,83 @@ public final class Dfsort extends UtilityProgram {
     }
 
     /** 書ける副オペランド。ここに無いものは誤りである (暫定判断 P-047)。 */
+    // ---- 記号 ({@code SYMNAMES}) ----
+
+    /** {@code 名前,p,l,f} か {@code 名前,定数} の並び。名前は大文字と小文字を分ける。 */
+    private void readSymbols(ProgramContext context) {
+        if (!context.catalog().isAssigned(SYMNAMES)) {
+            return;
+        }
+        for (String line : control(context, SYMNAMES)) {
+            if (line.startsWith("*")) {
+                continue;
+            }
+            // 引用符の外の最初の空白から後ろは注釈である
+            StringBuilder text = new StringBuilder();
+            boolean quoted = false;
+            for (char c : line.stripLeading().toCharArray()) {
+                quoted ^= c == '\'';
+                if (c == ' ' && !quoted) {
+                    break;
+                }
+                text.append(c);
+            }
+            int comma = text.indexOf(",");
+            if (comma > 0) {
+                symbols.put(text.substring(0, comma), text.substring(comma + 1));
+            }
+        }
+    }
+
+    /** 括弧の中を並びへ切り、記号を置き換える。 */
+    private List<String> listOf(String written) {
+        List<String> out = new ArrayList<>();
+        for (String item : JclOperands.split(JclOperands.unwrap(written))) {
+            String text = symbols.get(item.trim());
+            if (text == null) {
+                out.add(item);
+            } else {
+                out.addAll(JclOperands.split(text));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 組み直しの項目の並び。記号の前に桁 ({@code 10:名前}) を書ける。
+     *
+     * <p>記号が形まで持っていても、直し方が続かなければ<b>形は効かない</b>。直に
+     * {@code p,m,f} と書けば {@code M0} で直るのと違うので、形に {@code ~} の印を付ける。
+     */
+    private List<String> itemsOf(String written) {
+        List<String> out = new ArrayList<>();
+        for (String item : JclOperands.split(JclOperands.unwrap(written))) {
+            String name = item.trim();
+            String column = "";
+            int colon = name.indexOf(':');
+            if (colon > 0 && digitsOnly(name.substring(0, colon))) {
+                column = name.substring(0, colon + 1);
+                name = name.substring(colon + 1).trim();
+            }
+            String text = symbols.get(name);
+            if (text == null) {
+                out.add(item);
+                continue;
+            }
+            List<String> parts = new ArrayList<>(JclOperands.split(text));
+            if (parts.size() > 2) {
+                parts.set(2, MARK + parts.get(2).trim());
+            }
+            parts.set(0, column + parts.get(0));
+            out.addAll(parts);
+        }
+        return out;
+    }
+
     private static final Set<String> KNOWN_OUTFIL = Set.of(
             "FNAMES", "FILES", "INCLUDE", "OMIT", "OUTREC", "BUILD", "SAVE", "FORMAT",
             "STARTREC", "ENDREC", "SPLIT", "SPLITBY", "LINES",
-            "HEADER1", "HEADER2", "TRAILER1", "TRAILER2");
+            "HEADER1", "HEADER2", "TRAILER1", "TRAILER2", "REMOVECC");
 
     /** {@code 鍵=n} の数。書かれていなければ既定を返す。 */
     private static int count(String operands, String key, int fallback) {
@@ -1059,9 +1270,9 @@ public final class Dfsort extends UtilityProgram {
      *
      * @return 書かれていなければ {@code null}
      */
-    private static List<String> itemsIn(String operands, String key) {
+    private List<String> itemsIn(String operands, String key) {
         String written = operand(operands, key);
-        return written == null ? null : JclOperands.split(JclOperands.unwrap(written));
+        return written == null ? null : itemsOf(written);
     }
 
     /** 値を取らないオペランドが書かれているか。{@code SAVE} と {@code SPLIT} である。 */
@@ -1106,13 +1317,14 @@ public final class Dfsort extends UtilityProgram {
      * @param format 形を言っていなければ {@code null}
      */
     private Test conditionOf(String cond, String format, CodePage codePage) {
-        if (cond.equalsIgnoreCase("ALL")) {
+        String word = JclOperands.unwrap(cond).trim();
+        if (word.equalsIgnoreCase("ALL")) {
             return new Always(true);
         }
-        if (cond.equalsIgnoreCase("NONE")) {
+        if (word.equalsIgnoreCase("NONE")) {
             return new Always(false);
         }
-        List<String> parts = JclOperands.split(JclOperands.unwrap(cond));
+        List<String> parts = listOf(cond);
         List<Test> conjunction = new ArrayList<>();
         List<Test> disjunction = new ArrayList<>();
         int at = 0;
@@ -1151,6 +1363,10 @@ public final class Dfsort extends UtilityProgram {
     }
 
     private Test oneTest(List<String> parts, int[] cursor, String format, CodePage codePage) {
+        if (cursor[0] < parts.size() && parts.get(cursor[0]).trim().startsWith("(")) {
+            // 括弧は先に見る。中は条件そのものである
+            return conditionOf(parts.get(cursor[0]++).trim(), format, codePage);
+        }
         int at = cursor[0];
         if (at + 3 >= parts.size()) {
             fail("ICE000I COND IS NOT VALID");

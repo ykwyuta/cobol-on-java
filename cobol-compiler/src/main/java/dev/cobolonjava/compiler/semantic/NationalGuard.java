@@ -49,7 +49,8 @@ public final class NationalGuard {
             branch.onFalse().forEach(this::statement);
             return;
         }
-        components(statement, origin, false);
+        // SQL の host variable は国字を UTF-16 のまま渡せる
+        components(statement, origin, statement instanceof Statement.Sql);
     }
 
     private void condition(Condition condition, Origin origin) {
@@ -153,7 +154,7 @@ public final class NationalGuard {
 
     private void refuse(Origin origin, String what) {
         diagnostics.add(new Diagnostic(origin, what + " cannot be used in this statement yet:"
-                + " national data is supported in MOVE, DISPLAY, INITIALIZE, CALL, relation"
+                + " national data is supported in MOVE, DISPLAY, INITIALIZE, CALL, EXEC SQL, relation"
                 + " conditions, NATIONAL-OF and DISPLAY-OF"));
     }
 

@@ -9,15 +9,12 @@ import dev.cobolonjava.runtime.sort.SortKey;
 import dev.cobolonjava.runtime.sort.SortWork;
 import dev.cobolonjava.runtime.storage.DataView;
 import dev.cobolonjava.runtime.storage.Storage;
-import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -58,16 +55,30 @@ public final class Icetool extends UtilityProgram {
     private int highest;
     /** 失敗した操作のところで打ち切るか。 */
     private boolean stopping = true;
+    /** いま動いている操作の復帰コード。 */
+    private int code;
 
     @Override
     public void run(Storage storage, ProgramContext context, DataView[] arguments) {
         highest = 0;
+        boolean scanning = false;
         for (String statement : statements(control(context, TOOLIN))) {
-            int before = highest;
+            List<String> words = words(statement);
+            if (!words.isEmpty() && words.get(0).equalsIgnoreCase("MODE")) {
+                // MODE は打ち切りも解く。次の MODE までが 1 つの区切りである
+                print(context, TOOLMSG, "ICE627I MODE");
+                mode(context, words);
+                scanning = words.size() > 1 && words.get(1).equalsIgnoreCase("SCAN");
+                continue;
+            }
+            if (scanning) {
+                continue;
+            }
+            code = 0;
             execute(context, statement);
-            if (stopping && highest > before && highest >= 12) {
+            if (stopping && code >= 8) {
                 print(context, TOOLMSG, "ICE602I OPERATION SEQUENCE STOPPED");
-                break;
+                scanning = true;
             }
         }
         print(context, TOOLMSG, "ICE052I 0 END OF ICETOOL. RETURN CODE IS " + highest);
@@ -113,13 +124,20 @@ public final class Icetool extends UtilityProgram {
         }
         String operator = words.get(0).toUpperCase(Locale.ROOT);
         print(context, TOOLMSG, "ICE627I " + operator);
+        String unknown = unknownOperand(operator, statement);
+        if (unknown != null) {
+            // 読み飛ばすと、頼まれたことをせずに正常で終わる
+            print(context, TOOLMSG, "ICE600I " + operator + " OPERAND IS NOT SUPPORTED YET: "
+                    + unknown);
+            fail(12);
+            return;
+        }
         switch (operator) {
-            case "MODE" -> mode(context, words);
             case "COPY" -> copy(context, statement);
             case "SORT" -> sort(context, statement);
             case "COUNT" -> count(context, statement);
             case "DISPLAY" -> display(context, statement);
-            case "OCCUR" -> occur(context, statement);
+            case "OCCUR", "OCCURS" -> occur(context, statement);
             case "SELECT" -> select(context, statement);
             case "MERGE" -> merge(context, statement);
             case "STATS" -> stats(context, statement);
@@ -137,12 +155,75 @@ public final class Icetool extends UtilityProgram {
         }
     }
 
-    /** {@code MODE STOP} と {@code MODE CONTINUE}。 */
+    /** 操作ごとに書ける語。{@code VSAMTYPE} はどれにも書ける。 */
+    private static final Map<String, Set<String>> OPERANDS = Map.ofEntries(
+            Map.entry("COPY", Set.of("FROM", "TO", "USING", "SERIAL")),
+            Map.entry("SORT", Set.of("FROM", "TO", "USING", "SERIAL")),
+            Map.entry("MERGE", Set.of("FROM", "TO", "USING", "SERIAL")),
+            Map.entry("COUNT", Set.of("FROM", "EMPTY", "NOTEMPTY", "HIGHER", "LOWER", "EQUAL",
+                    "NOTEQUAL", "RC4", "RC8", "RC12", "SUB", "ADD")),
+            Map.entry("DISPLAY", Set.of("FROM", "LIST", "ON", "TITLE", "BLANK")),
+            Map.entry("OCCUR", Set.of("FROM", "LIST", "ON", "TITLE", "BLANK", "ALLDUPS", "NODUPS",
+                    "HIGHER", "LOWER", "EQUAL")),
+            Map.entry("OCCURS", Set.of("FROM", "LIST", "ON", "TITLE", "BLANK", "ALLDUPS", "NODUPS",
+                    "HIGHER", "LOWER", "EQUAL")),
+            Map.entry("SELECT", Set.of("FROM", "TO", "DISCARD", "ON", "ALLDUPS", "NODUPS",
+                    "HIGHER", "LOWER", "EQUAL", "FIRST", "LAST", "FIRSTDUP", "LASTDUP")),
+            Map.entry("STATS", Set.of("FROM", "ON")),
+            Map.entry("RANGE", Set.of("FROM", "ON", "HIGHER", "LOWER", "EQUAL", "NOTEQUAL")),
+            Map.entry("UNIQUE", Set.of("FROM", "ON")),
+            Map.entry("VERIFY", Set.of("FROM", "ON", "NOSIGN", "LIMIT")),
+            Map.entry("SPLICE", Set.of("FROM", "TO", "ON", "WITH", "WITHALL", "WITHANY",
+                    "WITHEACH", "KEEPNODUPS", "KEEPBASE")),
+            Map.entry("SUBSET", Set.of("FROM", "TO", "DISCARD", "KEEP", "REMOVE", "INPUT",
+                    "OUTPUT", "HEADER", "TRAILER", "FIRST", "LAST", "RRN")),
+            Map.entry("RESIZE", Set.of("FROM", "TO", "TOLEN")));
+
+    /**
+     * 書けない語。
+     *
+     * @return 無ければ {@code null}
+     */
+    private static String unknownOperand(String operator, String statement) {
+        Set<String> known = OPERANDS.get(operator);
+        if (known == null) {
+            return null;
+        }
+        // 引用符の中と括弧の中を落とせば、語だけが残る
+        StringBuilder bare = new StringBuilder();
+        int depth = 0;
+        boolean quoted = false;
+        for (char c : statement.toCharArray()) {
+            if (c == '\'') {
+                quoted = !quoted;
+            } else if (!quoted && c == '(') {
+                depth++;
+            } else if (!quoted && c == ')') {
+                depth--;
+                bare.append(' ');
+            } else if (!quoted && depth == 0) {
+                bare.append(c);
+            }
+        }
+        List<String> words = words(bare.toString());
+        for (String word : words.subList(1, words.size())) {
+            String key = word.toUpperCase(Locale.ROOT);
+            if (!known.contains(key) && !key.equals("VSAMTYPE")) {
+                return key;
+            }
+        }
+        return null;
+    }
+
+    /** {@code MODE STOP} と {@code MODE CONTINUE} と {@code MODE SCAN}。 */
     private void mode(ProgramContext context, List<String> words) {
         String written = words.size() < 2 ? "" : words.get(1).toUpperCase(Locale.ROOT);
         switch (written) {
             case "STOP" -> stopping = true;
             case "CONTINUE" -> stopping = false;
+            case "SCAN" -> {
+                // 次の MODE まで、綴りを見るだけで動かさない
+            }
             default -> {
                 print(context, TOOLMSG, "ICE600I MODE IS NOT VALID: " + written);
                 fail(12);
@@ -188,7 +269,7 @@ public final class Icetool extends UtilityProgram {
             return;
         }
         if (using != null) {
-            int code = delegate(context, List.of(from), to.get(0), using, false);
+            int code = delegate(context, List.of(from), to.get(0), using, false, !sorting);
             fail(code);
             if (code >= 12) {
                 return;
@@ -209,11 +290,12 @@ public final class Icetool extends UtilityProgram {
      * {@code SORTIN} を読んで {@code SORTOUT} へ書いている。
      *
      * @param merging {@code MERGE} なら入力を {@code SORTINnn} へ結び付ける
+     * @param copying {@code COPY} なら {@code OPTION COPY} を渡す。制御文に {@code SORT} は要らない
      * @param using {@code USING(cccc)} の名前。制御文は {@code ccccCNTL} にある
      * @return 呼び先の復帰コード
      */
     private int delegate(ProgramContext context, List<Path> from, Path to, String using,
-                         boolean merging) {
+                         boolean merging, boolean copying) {
         DataSetCatalog catalog = new DataSetCatalog(context.catalog().directory());
         if (merging) {
             for (int i = 0; i < from.size(); i++) {
@@ -224,11 +306,14 @@ public final class Icetool extends UtilityProgram {
         }
         catalog.assign("SORTOUT", to);
         catalog.assign("SYSIN", context.catalog().resolve(using + "CNTL"));
+        if (context.catalog().isAssigned("SYMNAMES")) {
+            catalog.assign("SYMNAMES", context.catalog().resolve("SYMNAMES"));
+        }
         if (context.catalog().isAssigned(DFSMSG)) {
             catalog.assign("SYSPRINT", context.catalog().resolve(DFSMSG));
         }
         ProgramContext sub = context.withCatalog(catalog);
-        new Dfsort().runFresh(sub, new DataView[0]);
+        new Dfsort(copying).runFresh(sub, new DataView[0]);
         return sub.returnCode();
     }
 
@@ -237,7 +322,8 @@ public final class Icetool extends UtilityProgram {
     /**
      * {@code COUNT FROM(dd)}。
      *
-     * <p>{@code EMPTY} などを書けば、件数が期待どおりでないときに復帰コードが立つ。
+     * <p>{@code EMPTY} などを書けば、<b>その条件に当てはまるとき</b>に復帰コードが立つ
+     * (DFSORT の手引きの「COUNT operator」)。既定は 12 で、{@code RC4} と {@code RC8} で変わる。
      * 「入力が空なら後続を飛ばす」という並びがこれで書ける。
      */
     private void count(ProgramContext context, String statement) {
@@ -247,17 +333,23 @@ public final class Icetool extends UtilityProgram {
             fail(12);
             return;
         }
-        int records = recordsIn(context, from);
+        int records = Math.max(0, recordsIn(context, from) - amount(statement, "SUB"))
+                + amount(statement, "ADD");
         print(context, TOOLMSG, "ICE628I RECORD COUNT: " + records);
-        Boolean held = expectation(statement, records);
-        if (held != null && !held) {
-            print(context, TOOLMSG, "ICE607I THE RECORD COUNT IS NOT AS EXPECTED");
-            fail(12);
+        Boolean met = expectation(statement, records);
+        if (met != null && met) {
+            print(context, TOOLMSG, "ICE607I THE RECORD COUNT MEETS THE CRITERION");
+            fail(hasWord(statement, "RC4") ? 4 : hasWord(statement, "RC8") ? 8 : 12);
         }
     }
 
+    private static int amount(String statement, String key) {
+        String written = parameter(statement, key);
+        return written == null ? 0 : number(written, 0);
+    }
+
     /**
-     * 件数についての期待。
+     * 件数についての条件に当てはまるか。
      *
      * @return 書かれていなければ {@code null}
      */
@@ -279,6 +371,10 @@ public final class Icetool extends UtilityProgram {
         String equal = parameter(statement, "EQUAL");
         if (equal != null) {
             return records == number(equal, -1);
+        }
+        String other = parameter(statement, "NOTEQUAL");
+        if (other != null) {
+            return records != number(other, -1);
         }
         return null;
     }
@@ -314,9 +410,9 @@ public final class Icetool extends UtilityProgram {
     }
 
     /**
-     * {@code OCCUR FROM(dd) LIST(dd) ON(p,l,fmt)}。
+     * {@code OCCUR FROM(dd) LIST(dd) ON(p,l,fmt) ON(VALCNT)}。
      *
-     * <p>値ごとの件数を並べる。どの値が何件あるかを知りたいだけのときに、整列と
+     * <p>違う値を並べる。件数は {@code ON(VALCNT)} を書いたときに付く。どの値が何件あるかを知りたいだけのときに、整列と
      * 数え上げをジョブへ書かずに済む。
      */
     private void occur(ProgramContext context, String statement) {
@@ -333,21 +429,34 @@ public final class Icetool extends UtilityProgram {
             return;
         }
         CodePage codePage = context.codePage();
-        Map<String, Integer> counts = new LinkedHashMap<>();
-        for (byte[] record : ordered(recordsOf(context, from), fields, codePage)) {
-            List<String> columns = new ArrayList<>();
-            for (SortField field : fields) {
-                columns.add(shown(record, field, codePage));
-            }
-            counts.merge(String.join("  ", columns), 1, Integer::sum);
-        }
         String title = quoted(statement, "TITLE");
         if (title != null) {
             print(context, list, title);
         }
-        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
-            print(context, list, entry.getKey() + "  " + entry.getValue());
+        boolean counted = allOf(statement, "ON").stream().anyMatch(Icetool::isCount);
+        for (List<byte[]> group : groups(ordered(recordsOf(context, from), fields, codePage),
+                fields, codePage)) {
+            Boolean met = expectation(statement, group.size());
+            boolean keep = met != null ? met
+                    : hasWord(statement, "ALLDUPS") ? group.size() > 1
+                    : !hasWord(statement, "NODUPS") || group.size() == 1;
+            if (!keep) {
+                continue;
+            }
+            List<String> columns = new ArrayList<>();
+            for (SortField field : fields) {
+                columns.add(shown(group.get(0), field, codePage));
+            }
+            if (counted) {
+                columns.add(String.format("%15d", group.size()));
+            }
+            print(context, list, String.join("  ", columns));
         }
+    }
+
+    /** {@code ON(VALCNT)}。場所ではなく件数を言う。 */
+    private static boolean isCount(List<String> parts) {
+        return parts.size() == 1 && parts.get(0).equalsIgnoreCase("VALCNT");
     }
 
     // ---- 選ぶ ----
@@ -361,8 +470,10 @@ public final class Icetool extends UtilityProgram {
     private void select(ProgramContext context, String statement) {
         Path from = ddOf(context, statement, "FROM");
         List<Path> to = ddsOf(context, statement, "TO");
+        List<Path> discard = ddsOf(context, statement, "DISCARD");
         List<SortField> fields = fieldsOf(context, statement);
-        if (from == null || to.isEmpty() || fields == null || fields.isEmpty()) {
+        if (from == null || (to.isEmpty() && discard.isEmpty()) || fields == null
+                || fields.isEmpty()) {
             print(context, TOOLMSG, "ICE601I SELECT NEEDS FROM, TO AND ON");
             fail(12);
             return;
@@ -375,61 +486,54 @@ public final class Icetool extends UtilityProgram {
         DataSetAttributes attributes = DataSetAttributes.read(from);
         CodePage codePage = context.codePage();
         List<byte[]> records = ordered(recordsOf(context, from), fields, codePage);
-        List<byte[]> chosen = choose(context, records, fields, statement, codePage);
-        if (chosen == null) {
-            fail(12);
-            return;
+        List<byte[]> chosen = new ArrayList<>();
+        List<byte[]> rest = new ArrayList<>();
+        for (List<byte[]> group : groups(records, fields, codePage)) {
+            for (int i = 0; i < group.size(); i++) {
+                Boolean keep = chooses(statement, i, group.size());
+                if (keep == null) {
+                    print(context, TOOLMSG, "ICE601I SELECT NEEDS A WAY TO CHOOSE");
+                    fail(12);
+                    return;
+                }
+                (keep ? chosen : rest).add(group.get(i));
+            }
         }
-        Records.Framed framed = Records.join(chosen, attributes, codePage, false);
-        for (Path path : to) {
-            writeSound(context, path, framed.bytes());
-            framed.attributes().write(path);
-        }
+        put(context, to, chosen, attributes, false);
+        put(context, discard, rest, attributes, false);
         print(context, TOOLMSG, "ICE606I RECORDS SELECTED: " + chosen.size());
     }
 
     /**
-     * 選び方を当てる。
+     * 組の中の 1 本を選ぶか。
      *
-     * @return 選び方が読めなければ {@code null}
+     * <p>{@code FIRST(n)} は先頭の n 本、{@code FIRSTDUP(n)} と {@code LASTDUP} は
+     * <b>2 本以上ある組</b>だけを見る。
+     *
+     * @param index 組の中で何本目か。0 から
+     * @param size 組の大きさ
+     * @return 選び方が書かれていなければ {@code null}
      */
-    private List<byte[]> choose(ProgramContext context, List<byte[]> records,
-                                List<SortField> fields, String statement, CodePage codePage) {
-        List<List<byte[]>> groups = groups(records, fields, codePage);
-        List<byte[]> out = new ArrayList<>();
-        if (hasWord(statement, "FIRST")) {
-            groups.forEach(group -> out.add(group.get(0)));
-            return out;
+    private static Boolean chooses(String statement, int index, int size) {
+        if (mentions(statement, "FIRST")) {
+            return index < extent(statement, "FIRST");
+        }
+        if (mentions(statement, "FIRSTDUP")) {
+            return size > 1 && index < extent(statement, "FIRSTDUP");
         }
         if (hasWord(statement, "LAST")) {
-            groups.forEach(group -> out.add(group.get(group.size() - 1)));
-            return out;
+            return index == size - 1;
+        }
+        if (hasWord(statement, "LASTDUP")) {
+            return size > 1 && index == size - 1;
         }
         if (hasWord(statement, "ALLDUPS")) {
-            groups.stream().filter(group -> group.size() > 1).forEach(out::addAll);
-            return out;
+            return size > 1;
         }
         if (hasWord(statement, "NODUPS")) {
-            groups.stream().filter(group -> group.size() == 1).forEach(out::addAll);
-            return out;
+            return size == 1;
         }
-        String higher = parameter(statement, "HIGHER");
-        String lower = parameter(statement, "LOWER");
-        String equal = parameter(statement, "EQUAL");
-        if (higher != null || lower != null || equal != null) {
-            int bound = number(higher != null ? higher : lower != null ? lower : equal, -1);
-            for (List<byte[]> group : groups) {
-                boolean keep = higher != null ? group.size() > bound
-                        : lower != null ? group.size() < bound
-                        : group.size() == bound;
-                if (keep) {
-                    out.addAll(group);
-                }
-            }
-            return out;
-        }
-        print(context, TOOLMSG, "ICE601I SELECT NEEDS A WAY TO CHOOSE");
-        return null;
+        return expectation(statement, size);
     }
 
     /** 鍵が等しいものをまとめる。並べ替えたあとなので隣り合っている。 */
@@ -452,8 +556,7 @@ public final class Icetool extends UtilityProgram {
     private static boolean sameKey(byte[] left, byte[] right, List<SortField> fields,
                                    CodePage codePage) {
         for (SortField field : fields) {
-            if (SortField.compareBytes(field.slice(left, codePage),
-                    field.slice(right, codePage)) != 0) {
+            if (field.compare(left, right, codePage) != 0) {
                 return false;
             }
         }
@@ -499,7 +602,7 @@ public final class Icetool extends UtilityProgram {
                 return;
             }
         }
-        int code = delegate(context, from, to.get(0), using, true);
+        int code = delegate(context, from, to.get(0), using, true, false);
         fail(code);
         if (code >= 12) {
             return;
@@ -524,7 +627,7 @@ public final class Icetool extends UtilityProgram {
         Path from = ddOf(context, statement, "FROM");
         List<SortField> fields = fieldsOf(context, statement);
         List<byte[]> records = input(context, from, fields);
-        if (records == null) {
+        if (records == null || broken(context, records, fields)) {
             return;
         }
         CodePage codePage = context.codePage();
@@ -562,7 +665,7 @@ public final class Icetool extends UtilityProgram {
         Path from = ddOf(context, statement, "FROM");
         List<SortField> fields = fieldsOf(context, statement);
         List<byte[]> records = input(context, from, fields);
-        if (records == null) {
+        if (records == null || broken(context, records, fields)) {
             return;
         }
         BigDecimal higher = bound(statement, "HIGHER");
@@ -597,7 +700,7 @@ public final class Icetool extends UtilityProgram {
      * {@code UNIQUE FROM(dd) ON(p,l,fmt)...}。
      *
      * <p>違う値がいくつあるかを出す。{@code SELECT ... NODUPS} が「重なっていないレコード」
-     * を取り出すのに対し、こちらは<b>数だけ</b>を答える。組を作らないので並べ替えも要らない。
+     * を取り出すのに対し、こちらは<b>数だけ</b>を答える。
      */
     private void unique(ProgramContext context, String statement) {
         Path from = ddOf(context, statement, "FROM");
@@ -607,15 +710,8 @@ public final class Icetool extends UtilityProgram {
             return;
         }
         CodePage codePage = context.codePage();
-        Set<String> seen = new LinkedHashSet<>();
-        for (byte[] record : records) {
-            StringBuilder value = new StringBuilder();
-            for (SortField field : fields) {
-                value.append(codePage.decode(field.slice(record, codePage)));
-            }
-            seen.add(value.toString());
-        }
-        print(context, TOOLMSG, "ICE609I 0 NUMBER OF UNIQUE VALUES: " + seen.size());
+        int unique = groups(ordered(records, fields, codePage), fields, codePage).size();
+        print(context, TOOLMSG, "ICE609I 0 NUMBER OF UNIQUE VALUES: " + unique);
     }
 
     /**
@@ -626,7 +722,8 @@ public final class Icetool extends UtilityProgram {
      * これが実資産で {@code VERIFY} が書かれる理由である。
      *
      * <p>だから、ふるい分けが読めないバイトを 0 とみなすのと違い、ここでは
-     * {@link SortField#valid} を使って握り潰さない。
+     * {@link SortField#valid} を使って握り潰さない。{@code NOSIGN} なら符号は見ず、
+     * {@code LIMIT(n)} (既定は 200) に届いたら打ち切る。
      */
     private void verify(ProgramContext context, String statement) {
         Path from = ddOf(context, statement, "FROM");
@@ -636,7 +733,7 @@ public final class Icetool extends UtilityProgram {
             return;
         }
         for (SortField field : fields) {
-            if (field.format() == SortField.Format.CH || field.format() == SortField.Format.BI) {
+            if (field.format() != SortField.Format.ZD && field.format() != SortField.Format.PD) {
                 print(context, TOOLMSG,
                         "ICE601I VERIFY NEEDS A DECIMAL FORMAT: " + field.format());
                 fail(12);
@@ -644,10 +741,13 @@ public final class Icetool extends UtilityProgram {
             }
         }
         CodePage codePage = context.codePage();
+        boolean signs = !hasWord(statement, "NOSIGN");
+        String limit = parameter(statement, "LIMIT");
+        int most = limit == null ? 200 : Math.max(1, number(limit, 200));
         int broken = 0;
-        for (int i = 0; i < records.size(); i++) {
+        for (int i = 0; i < records.size() && broken < most; i++) {
             for (SortField field : fields) {
-                if (field.valid(records.get(i), codePage)) {
+                if (broken >= most || field.valid(records.get(i), signs, codePage)) {
                     continue;
                 }
                 print(context, TOOLMSG, "ICE612I 0 RECORD " + (i + 1)
@@ -669,8 +769,14 @@ public final class Icetool extends UtilityProgram {
      * <p>鍵が同じレコードを<b>1 本につなぐ</b>。片方に無い欄をもう片方から持ってくる仕掛け
      * であり、実資産では 2 つのファイルを突き合わせるのに使われる。
      *
-     * <p>組の 1 本目を土台にし、後から来たものの {@code WITH} の場所だけを重ね書きする。
-     * 鍵が同じなら<b>後の値が勝つ</b>ということであり、更新レコードを当てる形になる。
+     * <p>組の 1 本目を土台にし、{@code WITH} の場所を重ね書きする。重ねる相手は語で変わる。
+     * <ul>
+     *   <li>何も書かなければ<b>最後の 1 本だけ</b>。間のものは見ない
+     *   <li>{@code WITHALL} は 2 本目からのそれぞれについて 1 本ずつ作る
+     *   <li>{@code WITHANY} は空白でない場所を順に重ねる
+     *   <li>{@code WITHEACH} は n 番目の {@code WITH} を n 本目の相手から取る
+     * </ul>
+     * <p>{@code KEEPBASE} を書けば、土台もそのまま前に出る。
      *
      * <p>既定では組になったものだけを出す。1 本しかないものも出したければ
      * {@code KEEPNODUPS} と書く。「両方にあるものだけ」と「片方にしかないものも」を
@@ -686,11 +792,6 @@ public final class Icetool extends UtilityProgram {
             fail(12);
             return;
         }
-        if (hasWord(statement, "KEEPBASE") || parameter(statement, "USING") != null) {
-            print(context, TOOLMSG, "ICE600I SPLICE KEEPBASE AND USING ARE NOT SUPPORTED YET");
-            fail(12);
-            return;
-        }
         List<int[]> places = places(context, with);
         List<byte[]> records = input(context, from, fields);
         if (places == null || records == null) {
@@ -700,13 +801,42 @@ public final class Icetool extends UtilityProgram {
         boolean nodups = hasWord(statement, "KEEPNODUPS");
         List<byte[]> out = new ArrayList<>();
         for (List<byte[]> group : groups(ordered(records, fields, codePage), fields, codePage)) {
-            if (group.size() == 1 && !nodups) {
+            byte[] base = group.get(0);
+            if (group.size() == 1) {
+                if (nodups) {
+                    out.add(base);
+                }
                 continue;
             }
-            byte[] spliced = group.get(0).clone();
-            for (int i = 1; i < group.size(); i++) {
+            if (hasWord(statement, "KEEPBASE")) {
+                out.add(base);
+            }
+            List<byte[]> rest = group.subList(1, group.size());
+            if (hasWord(statement, "WITHALL")) {
+                for (byte[] each : rest) {
+                    byte[] made = base.clone();
+                    places.forEach(place -> overlay(made, each, place, codePage));
+                    out.add(made);
+                }
+                continue;
+            }
+            byte[] spliced = base.clone();
+            if (hasWord(statement, "WITHANY")) {
+                for (byte[] each : rest) {
+                    for (int[] place : places) {
+                        if (!blank(SortField.slice(each, place[0], place[1], codePage.space()),
+                                codePage)) {
+                            overlay(spliced, each, place, codePage);
+                        }
+                    }
+                }
+            } else if (hasWord(statement, "WITHEACH")) {
+                for (int i = 0; i < Math.min(rest.size(), places.size()); i++) {
+                    overlay(spliced, rest.get(i), places.get(i), codePage);
+                }
+            } else {
                 for (int[] place : places) {
-                    overlay(spliced, group.get(i), place[0], place[1], codePage);
+                    overlay(spliced, rest.get(rest.size() - 1), place, codePage);
                 }
             }
             out.add(spliced);
@@ -736,13 +866,22 @@ public final class Icetool extends UtilityProgram {
     }
 
     /** 場所 1 つを重ね書きする。土台からはみ出す分は捨てる。 */
-    private static void overlay(byte[] into, byte[] from, int offset, int length,
-                                CodePage codePage) {
-        byte[] taken = SortField.slice(from, offset, length, codePage.space());
+    private static void overlay(byte[] into, byte[] from, int[] place, CodePage codePage) {
+        int offset = place[0];
+        byte[] taken = SortField.slice(from, offset, place[1], codePage.space());
         int room = Math.min(taken.length, into.length - offset);
         if (offset >= 0 && room > 0) {
             System.arraycopy(taken, 0, into, offset, room);
         }
+    }
+
+    private static boolean blank(byte[] bytes, CodePage codePage) {
+        for (byte each : bytes) {
+            if (each != codePage.space()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -758,13 +897,8 @@ public final class Icetool extends UtilityProgram {
         Path from = ddOf(context, statement, "FROM");
         List<Path> to = ddsOf(context, statement, "TO");
         List<Path> discard = ddsOf(context, statement, "DISCARD");
-        if (to.isEmpty()) {
+        if (to.isEmpty() && discard.isEmpty()) {
             print(context, TOOLMSG, "ICE601I SUBSET NEEDS FROM AND TO");
-            fail(12);
-            return;
-        }
-        if (parameter(statement, "USING") != null) {
-            print(context, TOOLMSG, "ICE600I SUBSET USING IS NOT SUPPORTED YET");
             fail(12);
             return;
         }
@@ -797,44 +931,42 @@ public final class Icetool extends UtilityProgram {
     /**
      * どのレコードが名指されているか。
      *
+     * <p>{@code FIRST} は {@code HEADER}、{@code LAST} は {@code TRAILER} とも書ける。
+     * {@code RRN(q)} は 1 本、{@code RRN(q,r)} は<b>範囲</b>、{@code RRN(q,*)} は終わりまでで、
+     * 何度書いてもよい。何も書かなければ全部である。
+     *
      * @return 選び方が読めなければ {@code null}
      */
     private boolean[] named(ProgramContext context, String statement, int count) {
         boolean[] out = new boolean[count];
         boolean said = false;
-        if (mentions(statement, "FIRST")) {
-            int many = Math.min(count, extent(statement, "FIRST"));
-            for (int i = 0; i < many; i++) {
-                out[i] = true;
+        for (String key : List.of("FIRST", "HEADER")) {
+            if (mentions(statement, key)) {
+                Arrays.fill(out, 0, Math.min(count, extent(statement, key)), true);
+                said = true;
             }
-            said = true;
         }
-        if (mentions(statement, "LAST")) {
-            int many = Math.min(count, extent(statement, "LAST"));
-            for (int i = count - many; i < count; i++) {
-                out[i] = true;
+        for (String key : List.of("LAST", "TRAILER")) {
+            if (mentions(statement, key)) {
+                Arrays.fill(out, count - Math.min(count, extent(statement, key)), count, true);
+                said = true;
             }
-            said = true;
         }
-        String numbers = parameter(statement, "RRN");
-        if (numbers != null) {
-            for (String written : words(numbers.replace(",", " "))) {
-                int rrn = number(written, -1);
-                if (rrn < 1) {
-                    print(context, TOOLMSG, "ICE601I RRN IS NOT A NUMBER: " + written);
-                    fail(12);
-                    return null;
-                }
-                if (rrn <= count) {
-                    out[rrn - 1] = true;
-                }
+        for (List<String> written : allOf(statement, "RRN")) {
+            int from = written.isEmpty() ? -1 : number(written.get(0), -1);
+            int to = written.size() < 2 ? from
+                    : written.get(1).equals("*") ? Integer.MAX_VALUE : number(written.get(1), -1);
+            if (from < 1 || to < 1 || written.size() > 2) {
+                print(context, TOOLMSG, "ICE601I RRN IS NOT VALID: " + written);
+                fail(12);
+                return null;
             }
+            int first = Math.min(from, to);
+            Arrays.fill(out, Math.min(count, first - 1), Math.min(count, Math.max(from, to)), true);
             said = true;
         }
         if (!said) {
-            print(context, TOOLMSG, "ICE601I SUBSET NEEDS FIRST, LAST OR RRN");
-            fail(12);
-            return null;
+            Arrays.fill(out, true);
         }
         return out;
     }
@@ -853,9 +985,8 @@ public final class Icetool extends UtilityProgram {
     /**
      * {@code RESIZE FROM(dd) TO(dd) TOLEN(n)} (要件 FR-137)。
      *
-     * <p>レコードの長さを変える。中身は<b>一続きのバイト列として</b>数え直すので、
-     * 長くすれば何本かが 1 本になり、短くすれば 1 本が何本かになる。機械の間で資産を
-     * 運ぶときに、片方の様式へ合わせるために使う。
+     * <p>レコードの長さを変える。長くすれば<b>丸ごと入るだけの本数</b>を 1 本にし、短くすれば
+     * 1 本を何本かに切る。レコードが 2 本の出力にまたがることは無く、余りは空白で埋まる。
      *
      * <p>可変長では長さが 1 つに決まらないので断る。ホストの {@code RESIZE} も固定長を
      * 前提にしている。
@@ -880,15 +1011,28 @@ public final class Icetool extends UtilityProgram {
             fail(12);
             return;
         }
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        for (byte[] record : records) {
-            buffer.writeBytes(record);
-        }
-        byte[] bytes = buffer.toByteArray();
+        byte space = context.codePage().space();
+        int width = Math.max(1, records.stream().mapToInt(each -> each.length).max().orElse(1));
         List<byte[]> out = new ArrayList<>();
-        for (int at = 0; at < bytes.length; at += length) {
-            byte[] piece = Arrays.copyOfRange(bytes, at, Math.min(at + length, bytes.length));
-            out.add(SortField.padded(piece, length, context.codePage().space()));
+        if (width <= length) {
+            int many = length / width;
+            for (int at = 0; at < records.size(); at += many) {
+                byte[] made = new byte[length];
+                Arrays.fill(made, space);
+                for (int i = at; i < Math.min(at + many, records.size()); i++) {
+                    System.arraycopy(records.get(i), 0, made, (i - at) * width,
+                            records.get(i).length);
+                }
+                out.add(made);
+            }
+        } else {
+            for (byte[] record : records) {
+                for (int at = 0; at < record.length; at += length) {
+                    byte[] piece = Arrays.copyOfRange(record, at,
+                            Math.min(at + length, record.length));
+                    out.add(SortField.padded(piece, length, space));
+                }
+            }
         }
         put(context, to, out,
                 new DataSetAttributes(RecordFormat.FIXED, length, context.codePage()), false);
@@ -940,6 +1084,9 @@ public final class Icetool extends UtilityProgram {
     private List<SortField> fieldsOf(ProgramContext context, String statement) {
         List<SortField> out = new ArrayList<>();
         for (List<String> parts : allOf(statement, "ON")) {
+            if (isCount(parts)) {
+                continue;
+            }
             if (parts.size() < 3) {
                 print(context, TOOLMSG, "ICE601I ON NEEDS A POSITION, LENGTH AND FORMAT");
                 return null;
@@ -1004,10 +1151,32 @@ public final class Icetool extends UtilityProgram {
         }
     }
 
-    /** 場所の値を、見せるための文字にする。 */
+    /**
+     * 計算する前に、読めない 10 進数を報せる。
+     *
+     * @return 報せたか
+     */
+    private boolean broken(ProgramContext context, List<byte[]> records, List<SortField> fields) {
+        for (int i = 0; i < records.size(); i++) {
+            for (SortField field : fields) {
+                if (!field.valid(records.get(i), true, context.codePage())) {
+                    print(context, TOOLMSG, "ICE612I 0 RECORD " + (i + 1)
+                            + " HAS AN INVALID DECIMAL VALUE AT " + (field.offset() + 1));
+                    fail(12);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 場所の値を、見せるための文字にする。読めない 10 進数は {@code *} で埋める。 */
     private static String shown(byte[] record, SortField field, CodePage codePage) {
         if (field.format() == SortField.Format.CH) {
             return codePage.decode(field.slice(record, codePage));
+        }
+        if (!field.valid(record, true, codePage)) {
+            return "*".repeat(field.digits());
         }
         return field.number(record, codePage).toBigDecimal().toPlainString();
     }
@@ -1150,6 +1319,7 @@ public final class Icetool extends UtilityProgram {
     }
 
     private void fail(int code) {
+        this.code = Math.max(this.code, code);
         highest = Math.max(highest, code);
     }
 }

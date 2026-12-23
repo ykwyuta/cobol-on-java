@@ -17,6 +17,9 @@ import java.util.List;
 public record Step(String name, String program, String parm, List<DdAssignment> dd,
                    StepCondition condition) {
 
+    /** {@code PGM=*.ステップ.DD} が指すモジュールを割り当てる DD 名。JCL には書けない名前である。 */
+    public static final String PROGRAM_DD = "PGM=*";
+
     public Step {
         dd = List.copyOf(dd);
     }

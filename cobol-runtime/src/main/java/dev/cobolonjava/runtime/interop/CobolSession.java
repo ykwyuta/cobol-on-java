@@ -161,6 +161,11 @@ public final class CobolSession implements AutoCloseable {
         return new CobolCallResult(id, termination, context.returnCode(), storage);
     }
 
+    /** 呼出し中 (まだ戻っていない) のプログラムか。 */
+    public boolean active(String name) {
+        return context.isActive(ProgramId.of(name).value());
+    }
+
     /** 読み込み済みインスタンスと WORKING-STORAGE を忘れる。 */
     public void cancel(String name) {
         checkUsable();

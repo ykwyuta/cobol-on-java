@@ -136,7 +136,7 @@ class CicsExecutionConditionTest {
         assertTrue(execution.takeAbendHandler().isEmpty());
         execution.resetAbendHandler();
 
-        CicsExecution.ConditionHandler first = execution.takeAbendHandler().orElseThrow();
+        CicsExecution.AbendExit first = execution.takeAbendHandler().orElseThrow();
 
         assertEquals(owner, first.owner());
         assertEquals(5, first.target());

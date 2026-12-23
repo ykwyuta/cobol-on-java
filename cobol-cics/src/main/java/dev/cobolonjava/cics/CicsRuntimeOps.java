@@ -17,6 +17,9 @@ public final class CicsRuntimeOps {
     public static final int NO_CONDITION_TRANSFER = -1;
     private static final int HANDLE_CONDITION_FUNCTION = 0x0204;
     private static final int ASSIGN_FUNCTION = 0x0208;
+    private static final int HANDLE_AID_FUNCTION = 0x0206;
+    /** HANDLE AID の ANYKEY。PA key、PF key、CLEAR で効き、ENTER では効かない。 */
+    public static final int AID_ANYKEY = 0x100;
     private static final int IGNORE_CONDITION_FUNCTION = 0x020A;
     private static final int PUSH_HANDLE_FUNCTION = 0x020C;
     private static final int POP_HANDLE_FUNCTION = 0x020E;
@@ -263,6 +266,11 @@ public final class CicsRuntimeOps {
     public static int returnTaskCondition(
             ProgramContext context, String nextTransaction, DataView commarea,
             boolean immediate, boolean suppressDefaultHandling) {
+        if (nextTransaction != null && !execution(context).atHighestLevel()) {
+            // 次のtransactionを決められるのは、いちばん上のLINK levelのprogramだけである
+            return complete(context, RETURN_FUNCTION, CicsResponseCode.INVREQ, 1,
+                    suppressDefaultHandling, "RETURN");
+        }
         ReturnCommand command = nextTransaction == null
                 ? new ReturnCommand(java.util.Optional.empty(), payload(commarea))
                 : new ReturnCommand(java.util.Optional.of(TransId.of(nextTransaction)),
@@ -459,11 +467,14 @@ public final class CicsRuntimeOps {
                     default -> files.readPrevious(task, file, reqid, id, addressing, keyLength, update, access,
                             maxWait(execution));
                 };
-                if (found.response() == CicsResponseCode.NORMAL && update && tokenArea != null) {
+                // DUPKEY は、record を渡したうえで起きる条件である
+                boolean delivered = found.response() == CicsResponseCode.NORMAL
+                        || found.response() == CicsResponseCode.DUPKEY;
+                if (delivered && update && tokenArea != null) {
                     setFileToken(tokenArea, found.token(), label);
                 }
                 result = new CicsFilePort.Result(found.response(), found.response2());
-                if (found.response() == CicsResponseCode.NORMAL) {
+                if (delivered) {
                     byte[] record = found.data();
                     if (set) {
                         setPointer(required, data, record, label);
@@ -557,7 +568,7 @@ public final class CicsRuntimeOps {
      * SYNCPOINT (TS / TD / RETRIEVE では次の同じ命令や task の終わり) まで有効と書くが、それより後に使っても失敗させない。
      * 置き場に書いた値は record やキューに戻らない。
      */
-    private static void setPointer(ProgramContext context, DataView pointer, byte[] data, String label) {
+    static void setPointer(ProgramContext context, DataView pointer, byte[] data, String label) {
         if (pointer.length() != 4) {
             throw new CicsTaskStateException(label + " SET must be a POINTER data area");
         }
@@ -1432,6 +1443,34 @@ public final class CicsRuntimeOps {
         completeLocalCommand(required, HANDLE_CONDITION_FUNCTION);
     }
 
+    /**
+     * HANDLE AID のoption 1つを現在のCICS LINK levelへ登録する。
+     *
+     * @param aid    端末が送るAIDの値、または{@link #AID_ANYKEY}
+     * @param target 移る段落。負ならlabelの無いoptionで、そのkeyでは移らない (ANYKEYも効かない)
+     */
+    public static void handleAid(ProgramContext context, int aid, int target) {
+        ProgramContext required = Objects.requireNonNull(context, "context");
+        execution(required).handleAid(required.currentInvocationToken(), aid, target);
+        completeLocalCommand(required, HANDLE_AID_FUNCTION);
+    }
+
+    /**
+     * 入力の命令を終えたあとの移り先 (HANDLE AID)。conditionの処置より先に選ぶ。
+     * RESPかNOHANDLEを書いた命令では移らない。
+     */
+    private static Optional<CicsExecution.ConditionHandler> aidHandler(
+            CicsExecution execution, dev.cobolonjava.cics.bms.BmsAid aid, boolean suppressDefaultHandling) {
+        return suppressDefaultHandling ? Optional.empty() : execution.aidHandler(aid);
+    }
+
+    private static int transferTo(ProgramContext context, CicsExecution.ConditionHandler selected) {
+        if (selected.owner() != context.currentInvocationToken()) {
+            throw new ProgramTargetTransfer(selected.owner(), selected.target(), "CICS condition transfer");
+        }
+        return selected.target();
+    }
+
     /** 現在のCICS LINK levelのcondition処置一式を退避して一時停止する。 */
     public static void pushHandle(ProgramContext context) {
         ProgramContext required = Objects.requireNonNull(context, "context");
@@ -1563,7 +1602,7 @@ public final class CicsRuntimeOps {
     }
 
     /** channel / container の名前。末尾の空白だけを落とし、大文字小文字は変えない。 */
-    private static String containerName(
+    static String containerName(
             ProgramContext context, String literal, byte[] data, String option) {
         String text = literal != null ? literal : context.codePage().decode(data);
         String name = text.stripTrailing();
@@ -1574,7 +1613,7 @@ public final class CicsRuntimeOps {
         return name;
     }
 
-    private static int fullword(DataView view) {
+    static int fullword(DataView view) {
         byte[] bytes = view.toByteArray();
         if (bytes.length != Integer.BYTES) {
             throw new CicsTaskStateException("FLENGTH must be a 4-byte binary integer");
@@ -1582,7 +1621,7 @@ public final class CicsRuntimeOps {
         return java.nio.ByteBuffer.wrap(bytes).getInt();
     }
 
-    private static void setFullword(DataView view, int value) {
+    static void setFullword(DataView view, int value) {
         view.setBytes(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(value).array());
     }
 
@@ -1648,22 +1687,27 @@ public final class CicsRuntimeOps {
         try {
             execution.execute(command);
         } catch (CicsAbend failure) {
-            execution.recordAbend(failure.code());
             if (cancelHandlers) {
+                execution.recordAbend(failure.code());
                 throw failure;
             }
-            Optional<CicsExecution.ConditionHandler> handler = execution.takeAbendHandler();
-            if (handler.isEmpty()) {
-                throw failure;
-            }
-            CicsExecution.ConditionHandler selected = handler.orElseThrow();
-            if (selected.owner() != required.currentInvocationToken()) {
-                throw new ProgramTargetTransfer(
-                        selected.owner(), selected.target(), "CICS abend transfer");
-            }
-            return selected.target();
+            return abended(required, execution, failure);
         }
         throw new CicsTaskStateException("ABEND command returned without terminating the task");
+    }
+
+    /** 有効なabend exitへ移る。段落なら番号を返し、programならそのlevelへ抜ける。無ければtaskを終える。 */
+    private static int abended(ProgramContext context, CicsExecution execution, CicsAbend failure) {
+        execution.recordAbend(failure.code());
+        CicsExecution.AbendExit selected = execution.takeAbendHandler().orElseThrow(() -> failure);
+        if (selected.program() != null) {
+            throw new CicsAbendExit(selected.level(), ProgramId.of(selected.program()));
+        }
+        if (selected.owner() != context.currentInvocationToken()) {
+            throw new ProgramTargetTransfer(
+                    selected.owner(), selected.target(), "CICS abend transfer");
+        }
+        return selected.target();
     }
 
     /** 現在のabend codeを4文字で返す。abend未発生時はCICS互換の空白4文字である。 */
@@ -1762,6 +1806,8 @@ public final class CicsRuntimeOps {
     public static final int SEND_FREEKB = 8;
     public static final int SEND_ALARM = 16;
     public static final int SEND_FRSET = 32;
+    /** 送る前に、画面の保護されていないfieldを消す。 */
+    public static final int SEND_ERASEAUP = 64;
     /** CURSOR を書かなかった。 */
     public static final int CURSOR_NONE = -1;
     /** 値を持たない CURSOR (記号 cursor)。 */
@@ -1797,6 +1843,9 @@ public final class CicsRuntimeOps {
         Optional<dev.cobolonjava.cics.bms.BmsScreenSnapshot> current = shown
                 .filter(CicsTerminalScreen.MapScreen.class::isInstance)
                 .map(screen -> ((CicsTerminalScreen.MapScreen) screen).snapshot());
+        if ((flags & SEND_ERASEAUP) != 0) {
+            current = current.map(dev.cobolonjava.cics.bms.BmsScreenComposer::eraseUnprotected);
+        }
         dev.cobolonjava.cics.bms.BmsScreenComposer.SendOptions options =
                 new dev.cobolonjava.cics.bms.BmsScreenComposer.SendOptions(
                         erase, (flags & SEND_MAPONLY) != 0, dataOnly,
@@ -1860,7 +1909,10 @@ public final class CicsRuntimeOps {
                     CicsResponseCode.MAPFAIL, 0, new ContinueControl(CicsPayload.empty()));
             execution.eib(required.codePage()).completeCommand(
                     RECEIVE_MAP_FUNCTION, CicsResponseCode.MAPFAIL, 0);
-            return conditionTarget(required, outcome, suppressDefaultHandling, "RECEIVE MAP");
+            Optional<CicsExecution.ConditionHandler> key =
+                    aidHandler(execution, input.aid(), suppressDefaultHandling);
+            return key.isPresent() ? transferTo(required, key.orElseThrow())
+                    : conditionTarget(required, outcome, suppressDefaultHandling, "RECEIVE MAP");
         }
         dev.cobolonjava.cics.bms.BmsInputDecoder.Received received =
                 (dev.cobolonjava.cics.bms.BmsInputDecoder.Received) result;
@@ -1872,21 +1924,83 @@ public final class CicsRuntimeOps {
         into.setBytes(symbolic);
         execution.showScreen(new CicsTerminalScreen.MapScreen(received.screen()));
         completeLocalCommand(required, RECEIVE_MAP_FUNCTION);
-        return NO_CONDITION_TRANSFER;
+        return aidHandler(execution, input.aid(), suppressDefaultHandling)
+                .map(handler -> transferTo(required, handler)).orElse(NO_CONDITION_TRANSFER);
     }
 
-    /** SEND TEXT (設計 79 §8.5)。初期は 1 画面に収まる文字だけを受ける。 */
+    /** データ名で書いた MAP / MAPSET の名前。末尾の空白を落とす。 */
+    public static String bmsName(ProgramContext context, DataView area) {
+        String name = context.codePage().decode(area.toByteArray()).stripTrailing().toUpperCase(java.util.Locale.ROOT);
+        if (name.isEmpty()) {
+            throw new CicsTaskStateException("MAP or MAPSET data area is blank");
+        }
+        return name;
+    }
+
+    /** データ名で書いた CURSOR / LENGTH の半語。負の値は、書かなかった形や記号 cursor と区別して断る。 */
+    public static int sendNumber(DataView area) {
+        int value = halfword(area);
+        if (value < 0) {
+            throw new CicsTaskStateException("SEND CURSOR or LENGTH is negative: " + value);
+        }
+        return value;
+    }
+
+    /** SEND TEXT の改行 (X'15')。EBCDIC の code page だけで効く。 */
+    private static final byte NEW_LINE = 0x15;
+    private static final int TEXT_COLUMNS = 80;
+
+    /** 改行までを 80 桁の行の終わりまで空白で埋める。DBCS の byte に X'15' は無い。 */
+    private static byte[] textLines(byte[] data, byte blank) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(data.length);
+        boolean started = false;
+        for (byte value : data) {
+            if (value != NEW_LINE) {
+                out.write(value);
+                started = true;
+                continue;
+            }
+            // ちょうど行の終わりまで書いた後の改行で、空の行を足さない
+            int rest = TEXT_COLUMNS - out.size() % TEXT_COLUMNS;
+            for (int i = 0; i < rest && !(started && rest == TEXT_COLUMNS); i++) {
+                out.write(blank);
+            }
+            started = false;
+        }
+        return out.toByteArray();
+    }
+
+    /** LENGTH を書かない SEND TEXT。 */
     public static int sendTextCondition(
             ProgramContext context, DataView from, int flags, boolean suppressDefaultHandling) {
+        return sendTextCondition(context, from, flags, CURSOR_NONE, suppressDefaultHandling);
+    }
+
+    /**
+     * SEND TEXT (設計 79 §8.5)。初期は 1 画面に収まる文字だけを受ける。
+     *
+     * @param length LENGTH の値。書かなければ負で、FROM の長さを使う
+     */
+    public static int sendTextCondition(
+            ProgramContext context, DataView from, int flags, int length, boolean suppressDefaultHandling) {
         ProgramContext required = Objects.requireNonNull(context, "context");
         CicsExecution execution = execution(required);
-        if (Objects.requireNonNull(from, "from").length() > TEXT_SCREEN_SIZE) {
+        if (length > Objects.requireNonNull(from, "from").length()) {
+            throw new CicsTaskStateException("SEND TEXT LENGTH " + length + " does not fit the FROM area of "
+                    + from.length() + " bytes");
+        }
+        byte[] data = (length < 0 ? from : from.subView(0, length)).toByteArray();
+        byte blank = required.codePage().encode(" ")[0];
+        if (blank == 0x40) {
+            data = textLines(data, blank);
+        }
+        if (data.length > TEXT_SCREEN_SIZE) {
             throw new CicsTaskStateException("SEND TEXT longer than one 24x80 screen is not supported yet");
         }
         if (execution.terminalScreen().isPresent() && (flags & SEND_ERASE) == 0) {
             throw new CicsTaskStateException("SEND TEXT over an existing screen requires ERASE");
         }
-        String text = required.codePage().decode(from.toByteArray()).replace(' ', ' ');
+        String text = required.codePage().decode(data).replace(' ', ' ');
         execution.showScreen(new CicsTerminalScreen.TextScreen(text,
                 (flags & SEND_FREEKB) != 0, (flags & SEND_ALARM) != 0));
         completeLocalCommand(required, SEND_TEXT_FUNCTION);
@@ -1909,8 +2023,11 @@ public final class CicsRuntimeOps {
             next = new CicsTerminalScreen.TextScreen("", freeKeyboard, alarm);
         } else if (shown.get() instanceof CicsTerminalScreen.MapScreen mapScreen) {
             try {
+                boolean eraseAll = (flags & SEND_ERASEAUP) != 0;
                 next = new CicsTerminalScreen.MapScreen(
-                        dev.cobolonjava.cics.bms.BmsScreenComposer.control(mapScreen.snapshot(),
+                        dev.cobolonjava.cics.bms.BmsScreenComposer.control(eraseAll
+                                        ? dev.cobolonjava.cics.bms.BmsScreenComposer.eraseUnprotected(
+                                                mapScreen.snapshot()) : mapScreen.snapshot(),
                                 freeKeyboard, alarm, (flags & SEND_FRSET) != 0,
                                 cursor >= 0 ? java.util.OptionalInt.of(cursor)
                                         : java.util.OptionalInt.empty()));
@@ -2102,8 +2219,14 @@ public final class CicsRuntimeOps {
         };
     }
 
-    private static CicsExecution execution(ProgramContext context) {
+    static CicsExecution execution(ProgramContext context) {
         return Objects.requireNonNull(context, "context").service(CicsExecution.class);
+    }
+
+    /** 固有の作業を終えた命令の RESP を置き、処置を選ぶ。 */
+    static int complete(ProgramContext context, int function, int response, int response2,
+            boolean suppressDefaultHandling, String command) {
+        return containerOutcome(context, function, response, response2, suppressDefaultHandling, command);
     }
 
     private static int conditionTarget(
@@ -2124,22 +2247,29 @@ public final class CicsRuntimeOps {
                 return NO_CONDITION_TRANSFER;
             }
             if (selected.target() == CicsExecution.DEFAULT_CONDITION) {
-                throw defaultCondition(command, outcome);
+                return defaultCondition(context, command, outcome);
             }
-            if (selected.owner() != context.currentInvocationToken()) {
-                throw new ProgramTargetTransfer(
-                        selected.owner(), selected.target(), "CICS condition transfer");
-            }
-            return selected.target();
+            return transferTo(context, selected);
         }
-        throw defaultCondition(command, outcome);
+        return defaultCondition(context, command, outcome);
     }
 
-    private static CicsTaskStateException defaultCondition(
-            String command, CicsCommandOutcome outcome) {
-        return new CicsTaskStateException(
-                command + " failed with RESP=" + outcome.responseCode()
-                        + " RESP2=" + outcome.responseCode2());
+    /**
+     * 処置の無いconditionの既定処置 (暫定判断 P-201)。ENQBUSYは無視し、ほかはAEIx等でtaskを異常終了させる。
+     * 異常終了はHANDLE ABENDのexitへ届く。codeを確かめていないconditionは失敗させる。
+     */
+    private static int defaultCondition(
+            ProgramContext context, String command, CicsCommandOutcome outcome) {
+        if (outcome.responseCode() == CicsResponseCode.ENQBUSY) {
+            return NO_CONDITION_TRANSFER;
+        }
+        String detail = command + " failed with RESP=" + outcome.responseCode()
+                + " RESP2=" + outcome.responseCode2();
+        CicsExecution execution = execution(context);
+        CicsAbendCode code = CicsResponseCode.abendCode(outcome.responseCode()).map(CicsAbendCode::of)
+                .orElseThrow(() -> new CicsTaskStateException(detail));
+        return abended(context, execution,
+                new CicsAbend(execution.task().taskId(), code, detail));
     }
 
     private static void requireNoLegacyTransfer(int target, String command) {

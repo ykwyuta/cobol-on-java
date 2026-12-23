@@ -28,6 +28,7 @@ import java.util.regex.Pattern;
  * @param networkId        端末が属するnetworkのID ({@code INQUIRE ASSOCIATION ODNETWORKID})
  * @param security         {@code START}のTRANSIDとUSERIDの権限 (設計 84)。coordinatorと同じものを入れる
  * @param localSystems     自 regionとして扱うSYSID (設計 85 §4.1)。ほかのSYSIDはSYSIDERRになる
+ * @param counters         名前つきの counter ({@code DEFINE COUNTER} 等)。regionのtaskどうしで分け合う
  */
 public record CicsEnvironment(
         Optional<String> applid,
@@ -43,7 +44,8 @@ public record CicsEnvironment(
         CicsAsyncPort async,
         Optional<String> networkId,
         CicsSecurityPort security,
-        Set<String> localSystems) {
+        Set<String> localSystems,
+        CicsCounters counters) {
 
     /** APPLIDはVTAMの名前規則に合わせ、1〜8文字の英大文字・数字・国別文字に限る。 */
     private static final Pattern APPLID = Pattern.compile("[A-Z@#$][A-Z0-9@#$]{0,7}");
@@ -64,6 +66,7 @@ public record CicsEnvironment(
         Objects.requireNonNull(async, "async");
         Objects.requireNonNull(networkId, "networkId");
         Objects.requireNonNull(security, "security");
+        Objects.requireNonNull(counters, "counters");
         localSystems = Set.copyOf(localSystems);
         localSystems.forEach(value -> {
             if (!SYSID.matcher(value).matches()) {
@@ -97,7 +100,8 @@ public record CicsEnvironment(
                 CicsIntervalPort.sleeping(), Optional.empty(), CicsEnqueuePort.inMemory(),
                 CicsTerminalSettingsPort.inMemory(CicsCvda.NOUCTRAN), CicsFilePort.none(),
                 CicsTemporaryStoragePort.inMemory(), CicsTransientDataPort.none(), CicsStartPort.none(),
-                CicsAsyncPort.none(), Optional.empty(), CicsSecurityPort.derived(), Set.of());
+                CicsAsyncPort.none(), Optional.empty(), CicsSecurityPort.derived(), Set.of(),
+                new CicsCounters());
     }
 
     public static CicsEnvironment withApplid(String applid) {
@@ -106,85 +110,85 @@ public record CicsEnvironment(
 
     private CicsEnvironment withApplidValue(String value) {
         return new CicsEnvironment(Optional.of(value), clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** 時計だけを替えた構成。試験で時刻を固定するときに使う。 */
     public CicsEnvironment withClock(Clock value) {
         return new CicsEnvironment(applid, value, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** 待ちだけを替えた構成。 */
     public CicsEnvironment withInterval(CicsIntervalPort value) {
         return new CicsEnvironment(applid, clock, value, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** mapsetの定義を持たせた構成。 */
     public CicsEnvironment withMapsets(BmsMapsetCatalog value) {
         return new CicsEnvironment(applid, clock, interval, Optional.of(value), enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** 資源の排他を替えた構成。複数のJVMで分け合うときに使う。 */
     public CicsEnvironment withEnqueues(CicsEnqueuePort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, value, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** 端末の設定を替えた構成。 */
     public CicsEnvironment withTerminals(CicsTerminalSettingsPort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, value, files,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** file controlを替えた構成。 */
     public CicsEnvironment withFiles(CicsFilePort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, value,
-                temporaryStorage, transientData, starts, async, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** 一時記憶のキューを替えた構成。複数のJVMで分け合うときに使う。 */
     public CicsEnvironment withTemporaryStorage(CicsTemporaryStoragePort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                value, transientData, starts, async, networkId, security, localSystems);
+                value, transientData, starts, async, networkId, security, localSystems, counters);
     }
 
     /** 一時データのキューを替えた構成。 */
     public CicsEnvironment withTransientData(CicsTransientDataPort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, value, starts, async, networkId, security, localSystems);
+                temporaryStorage, value, starts, async, networkId, security, localSystems, counters);
     }
 
     /** STARTの間隔制御を持たせた構成。 */
     public CicsEnvironment withStarts(CicsStartPort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, value, async, networkId, security, localSystems);
+                temporaryStorage, transientData, value, async, networkId, security, localSystems, counters);
     }
 
     /** 非同期 API (RUN TRANSID / FETCH) の子の task を持たせた構成。 */
     public CicsEnvironment withAsync(CicsAsyncPort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, value, networkId, security, localSystems);
+                temporaryStorage, transientData, starts, value, networkId, security, localSystems, counters);
     }
 
     /** 端末が属するnetworkのIDを持たせた構成。 */
     public CicsEnvironment withNetworkId(String value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, Optional.of(value), security, localSystems);
+                temporaryStorage, transientData, starts, async, Optional.of(value), security, localSystems, counters);
     }
 
     /** STARTのTRANSIDとUSERIDの権限を持たせた構成 (設計 84)。coordinatorと同じものを入れる。 */
     public CicsEnvironment withSecurity(CicsSecurityPort value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, value, localSystems);
+                temporaryStorage, transientData, starts, async, networkId, value, localSystems, counters);
     }
 
     /** 自 regionとして扱うSYSIDを持たせた構成 (設計 85 §4.1)。 */
     public CicsEnvironment withLocalSystems(Set<String> value) {
         return new CicsEnvironment(applid, clock, interval, mapsets, enqueues, terminals, files,
-                temporaryStorage, transientData, starts, async, networkId, security, value);
+                temporaryStorage, transientData, starts, async, networkId, security, value, counters);
     }
 
     /** SYSIDを自 regionとして処理するか。構成した名前だけを自 regionとし、遠隔のsystemは持たない。 */

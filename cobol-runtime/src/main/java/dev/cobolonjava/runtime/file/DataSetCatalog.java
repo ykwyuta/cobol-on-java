@@ -25,6 +25,8 @@ public final class DataSetCatalog {
     private final java.util.Set<String> secondaries = new java.util.HashSet<>();
     /** 区分データセットのメンバを指す DD 名。 */
     private final java.util.Set<String> members = new java.util.HashSet<>();
+    /** 連結した DD の各段。 */
+    private final Map<String, java.util.List<Path>> parts = new java.util.HashMap<>();
 
     public DataSetCatalog(Path directory) {
         this.directory = directory;
@@ -38,6 +40,7 @@ public final class DataSetCatalog {
     /** DD 名と実際のファイルを結び付ける。 */
     public DataSetCatalog assign(String ddName, Path path) {
         assignments.put(ddName.toUpperCase(Locale.ROOT), path);
+        parts.remove(ddName.toUpperCase(Locale.ROOT));
         return this;
     }
 
@@ -48,7 +51,20 @@ public final class DataSetCatalog {
         limits.remove(key);
         secondaries.remove(key);
         members.remove(key);
+        parts.remove(key);
         return this;
+    }
+
+    /** 連結した DD の各段を覚える。{@link #assign} のあとに呼ぶ。 */
+    public DataSetCatalog concatenated(String ddName, java.util.List<Path> values) {
+        parts.put(ddName.toUpperCase(Locale.ROOT), java.util.List.copyOf(values));
+        return this;
+    }
+
+    /** DD が指すものを、連結した順に並べる。連結していなければ 1 つである。 */
+    public java.util.List<Path> parts(String ddName) {
+        java.util.List<Path> known = parts.get(ddName.toUpperCase(Locale.ROOT));
+        return known != null ? known : java.util.List.of(resolve(ddName));
     }
 
     /**

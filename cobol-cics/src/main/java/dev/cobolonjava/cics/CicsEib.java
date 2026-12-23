@@ -80,6 +80,11 @@ public final class CicsEib {
         });
     }
 
+    /** 今動いている program が受け取った COMMAREA の長さ。LINK / XCTL のたびに変わる。 */
+    void setCommareaLength(int length) {
+        putHalfword(EIBCALEN_OFFSET, length);
+    }
+
     /** file control が指した file の名前を EIBDS に置く。8 文字に空白を詰める。 */
     public void setDataset(String file, CodePage codePage) {
         byte[] name = new byte[EIBDS_LENGTH];
@@ -166,7 +171,7 @@ public final class CicsEib {
     /** EIBRCODE を binary zero にする condition と、それが起きてよい EIBFN の群 (上位 byte)。 */
     private static final java.util.Map<Integer, java.util.Set<Integer>> ZERO_RCODE_GROUPS = java.util.Map.ofEntries(
             java.util.Map.entry(CicsResponseCode.FILENOTFOUND, java.util.Set.of(0x0600)),
-            java.util.Map.entry(CicsResponseCode.NOTFND, java.util.Set.of(0x0600, 0x1000, 0x3400)),
+            java.util.Map.entry(CicsResponseCode.NOTFND, java.util.Set.of(0x0600, 0x1000, 0x2000, 0x3400)),
             java.util.Map.entry(CicsResponseCode.TRANSIDERR, java.util.Set.of(0x1000, 0x3400)),
             java.util.Map.entry(CicsResponseCode.NOTFINISHED, java.util.Set.of(0x3400)),
             java.util.Map.entry(CicsResponseCode.DISABLED, java.util.Set.of(0x3400)),
@@ -174,8 +179,10 @@ public final class CicsEib {
             java.util.Map.entry(CicsResponseCode.ENVDEFERR, java.util.Set.of(0x1000)),
             java.util.Map.entry(CicsResponseCode.TERMIDERR, java.util.Set.of(0x1000)),
             java.util.Map.entry(CicsResponseCode.NOTAUTH, java.util.Set.of(0x1000)),
-            java.util.Map.entry(CicsResponseCode.DUPREC, java.util.Set.of(0x0600)),
-            java.util.Map.entry(CicsResponseCode.INVREQ, java.util.Set.of(0x0600, 0x0800, 0x0A00, 0x1000, 0x3400)),
+            java.util.Map.entry(CicsResponseCode.DUPKEY, java.util.Set.of(0x0600)),
+            java.util.Map.entry(CicsResponseCode.DUPREC, java.util.Set.of(0x0600, 0x2000)),
+            java.util.Map.entry(CicsResponseCode.INVREQ, java.util.Set.of(0x0600, 0x0800, 0x0A00, 0x0E00, 0x1000,
+                    0x3400, 0x9600)),
             java.util.Map.entry(CicsResponseCode.QIDERR, java.util.Set.of(0x0800, 0x0A00)),
             java.util.Map.entry(CicsResponseCode.QZERO, java.util.Set.of(0x0800)),
             java.util.Map.entry(CicsResponseCode.ITEMERR, java.util.Set.of(0x0A00)),
@@ -189,7 +196,11 @@ public final class CicsEib {
             java.util.Map.entry(CicsResponseCode.LENGERR, java.util.Set.of(0x0600, 0x0800, 0x0A00, 0x1000, 0x3400)),
             java.util.Map.entry(CicsResponseCode.ENQBUSY, java.util.Set.of(0x1200)),
             java.util.Map.entry(CicsResponseCode.CONTAINERERR, java.util.Set.of(0x3400)),
-            java.util.Map.entry(CicsResponseCode.CHANNELERR, java.util.Set.of(0x1000, 0x3400)));
+            java.util.Map.entry(CicsResponseCode.CHANNELERR, java.util.Set.of(0x1000, 0x3400, 0x9600)),
+            // counter と container の browse (暫定判断 P-201)
+            java.util.Map.entry(CicsCounters.SUPPRESSED, java.util.Set.of(0x2000)),
+            java.util.Map.entry(CicsExtendedCommands.END, java.util.Set.of(0x9600)),
+            java.util.Map.entry(CicsExtendedCommands.TOKENERR, java.util.Set.of(0x9600)));
 
     /** 完了したcommandのfunction codeと、現在分類できる応答表現を一括反映する。 */
     public void completeCommand(int functionCode, int responseCode, int responseCode2) {
@@ -199,11 +210,12 @@ public final class CicsEib {
         }
         byte[] response = new byte[EIBRCODE_LENGTH];
         if (responseCode == CicsResponseCode.PGMIDERR) {
-            if ((functionCode & 0xFF00) != 0x0E00) {
+            // INQUIRE PROGRAM (SPI) の byte は確かめていないので binary zero のままにする
+            if ((functionCode & 0xFF00) != 0x0E00 && functionCode != 0x4E02) {
                 throw new IllegalArgumentException(
                         "PGMIDERR EIBRCODE is only classified for program control commands");
             }
-            response[0] = 0x01;
+            response[0] = (byte) (functionCode == 0x4E02 ? 0 : 0x01);
         } else if (responseCode == CicsResponseCode.MAPFAIL) {
             // BMS 群の EIBRCODE の byte は公開情報から確定できない。fidelity UNAVAILABLE として
             // binary zero を置く (設計 79 §3.3)。資産は RESP で判定している

@@ -37,9 +37,13 @@ import java.util.Map;
  * ことを知らない。
  *
  * <h2>知らないコマンドは黙って飛ばさない</h2>
- * <p>実資産の {@code IKJEFT01} は DB2 の {@code DSN} やプログラムの {@code CALL} を
- * 呼ぶのに使われていることが多い。それらを読み飛ばして復帰コード 0 で終われば、
- * <b>何もしていないステップが成功したことになる</b>。知らないコマンドは 12 で知らせる。
+ * <p>読み飛ばして復帰コード 0 で終われば、<b>何もしていないステップが成功したことになる</b>。
+ * 知らないコマンドは 12 で知らせる。
+ *
+ * <h2>{@code CALL} と Db2 の {@code RUN PROGRAM}</h2>
+ * <p>どちらも翻訳したプログラムを、ステップの {@code PGM=} と同じ道で呼ぶ。復帰コードは
+ * いちばん大きいものが残る。{@code DSNTIAUL} や {@code DSNTEP2} のような Db2 の見本
+ * プログラムは持たないので、書けば見つからないプログラムとして異常終了する。
  */
 public final class Ikjeft01 extends UtilityProgram {
 
@@ -79,11 +83,81 @@ public final class Ikjeft01 extends UtilityProgram {
             case "LISTCAT", "LISTC" -> listcat(context, operands);
             case "RENAME" -> rename(context, operands);
             case "DELETE" -> delete(context, operands);
+            case "CALL" -> call(context, operands);
+            // DSN は Db2 のコマンドを読む場所へ入るだけである。SQL は動的に動くので BIND は要らない
+            case "DSN", "END", "BIND", "REBIND" -> {
+            }
+            case "RUN" -> runProgram(context, operands);
             default -> {
                 say(context, "IKJ56500I COMMAND " + command + " NOT FOUND");
                 highest = Math.max(highest, 12);
             }
         }
+    }
+
+    /** ステップのプログラムと同じ道でプログラムを呼ぶ口。{@code JobRunner} が差し込む。 */
+    @FunctionalInterface
+    public interface Launcher {
+
+        /**
+         * @param parm {@code PARM} の文字。書かれていなければ {@code null}
+         */
+        void launch(ProgramContext context, String program, String parm);
+    }
+
+    private Launcher launcher;
+
+    /** 呼び方を差し込む。 */
+    public Ikjeft01 launching(Launcher value) {
+        launcher = value;
+        return this;
+    }
+
+    /**
+     * {@code CALL 'ライブラリ(プログラム)' ['引数']}、{@code CALL *(プログラム)}。
+     *
+     * <p>ライブラリの名前は見ない。翻訳したプログラムを探す場所は、ステップのものと同じである。
+     */
+    private void call(ProgramContext context, String operands) {
+        String text = operands.trim();
+        int end = text.startsWith("'") ? text.indexOf('\'', 1) + 1 : text.indexOf(' ');
+        String target = end <= 0 ? text : text.substring(0, end);
+        String rest = end <= 0 ? "" : text.substring(end).trim();
+        String name = unquote(target).toUpperCase(Locale.ROOT);
+        String member = memberOf(name);
+        if (name.isEmpty()) {
+            say(context, "IKJ56701I MISSING PROGRAM NAME");
+            highest = Math.max(highest, 12);
+            return;
+        }
+        // メンバを書かなければ TEMPNAME を呼ぶ
+        launch(context, member == null ? "TEMPNAME" : member,
+                rest.startsWith("'") ? unquote(rest) : null);
+    }
+
+    /** {@code RUN PROGRAM(名前) [PLAN(名前)] [LIB('名前')] [PARMS('引数')]}。 */
+    private void runProgram(ProgramContext context, String operands) {
+        Map<String, String> words = keywords(operands);
+        String program = firstOf(words, "PROGRAM", "PROG");
+        if (program == null) {
+            say(context, "DSNE118E PROGRAM NOT SPECIFIED");
+            highest = Math.max(highest, 12);
+            return;
+        }
+        String parm = firstOf(words, "PARMS", "PARM");
+        launch(context, program.trim().toUpperCase(Locale.ROOT),
+                parm == null ? null : unquote(parm.trim()));
+    }
+
+    private void launch(ProgramContext context, String program, String parm) {
+        if (launcher == null) {
+            say(context, "IKJ56500I PROGRAMS CANNOT BE CALLED HERE");
+            highest = Math.max(highest, 12);
+            return;
+        }
+        context.setReturnCode(0);
+        launcher.launch(context, program, parm);
+        highest = Math.max(highest, context.returnCode());
     }
 
     /**

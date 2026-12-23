@@ -1527,6 +1527,8 @@ VSAM の制御情報を持つ形式を選べるようにする。そのときに
 `JCLUTIL` で後続の `ICETOOL` が 0 件を数えていたことで見えた。`OUTFIL FNAMES=SORTOUT` と書いた
 ときは、その `OUTFIL` の出力だけになる。
 
+**2026-12-23 の追記**: Zeus と読める範囲を揃えた。`SORT` に `LINES` / `REMOVECC` / `STARTREC` などの帳票と記号 (`SYMNAMES`)、`SortEdit` に `Mn` の型 (`M0`〜`M26`)・`SIGNS=`・幅の表 (DFSORT の手引き SC23-6878 の表 50〜54)、`ICETOOL` に操作ごとに書ける語の検査と `COUNT` の復帰コード・`SUBSET`・`MODE SCAN`、`IDCAMS` に `IF` / `ELSE` / `DO` / `SET MAXCC`・`PRINT`・`BLDINDEX`・`VERIFY` と短い綴りを足した。`SUM` があふれる組は足さずに両方残す (`OVFLO=RC0`)。Zeus の側には `IEBCOPY`・`ICETOOL`・`IEBGENER` の編集・`OUTFIL` を新しく入れたので、2 つの処理系は同じ制御文に同じ答えを出す。`IEBGENER` の `ZP` / `PZ` の符号は両方とも正を `F` としたが、実機と突き合わせていない。`OVERLAY` / `IFTHEN` / `JOINKEYS` / `SECTIONS` は両方とも持たない。
+
 ---
 
 ## P-048 立たない異常終了コードがある
@@ -1917,6 +1919,8 @@ P-045 が挙げていた危うさもそこにあった。装置と通し番号�
 `LISTDS` のあとに `STATUS` などを書くと、以前は**黙って読み飛ばしていた**。出し方を
 確かめていないので断る (12)。覚え書きの番号と文面 (`IKJ56893I`、`IKJ56247I` ほか) はそれらしい
 ものであり、実機と突き合わせていない。`JCLTSO` の実機の `SYSTSPRT` で直す。
+
+**2026-12-23 の追記**: `CALL 'ライブラリ(プログラム)' ['引数']` と `CALL *(プログラム)`、`DSN` の中の `RUN PROGRAM(名前) PLAN(名前) [LIB] [PARMS]` を、ステップの `PGM=` と同じ道で動かすようにした (`JobRunner` が呼び方を差し込む)。復帰コードはいちばん大きいものが残る。`BIND` / `REBIND` は何もしない。`DSNTIAUL`・`DSNTEP2`・`DSNTIAD` は P-205 で入れた。
 
 ---
 
@@ -2599,7 +2603,7 @@ NIST CCVS85 の SQ201M から読み取った規則で実装している。
 
 | 項目 | 内容 |
 | --- | --- |
-| 状態 | 未解決 |
+| 状態 | 解消 (2026-12-23。実機とは突き合わせていない) |
 | 場所 | `DataDivisionBuilder.addReport` / `typeOf` / `addField` |
 | 関連要件 | FR-214、制約 C-4 |
 
@@ -2614,6 +2618,8 @@ NIST CCVS85 の SQ201M から読み取った規則で実装している。
 4 本とも使っていないので、いまの測定には現れない。
 
 **解消条件**: 制御の階層と小計の持ち回りを実装する。次の増分の候補である。
+
+**2026-12-23 の追記**: 制御の切れ目を入れた。`CONTROL` / `CONTROLS` (`FINAL` を含む)、`CONTROL HEADING` / `CONTROL FOOTING`、`SUM` と上の切れ目への繰り上げ、`GENERATE 報告書名` を `ReportLowering` が普通の文へ落とす。CONTROL 句に無い項目の脚注は断る。`USE BEFORE REPORTING` は集団を置く直前に動かし、`SUPPRESS PRINTING` はその 1 回だけ印字を止める。
 
 ## P-079 USE FOR DEBUGGING の受け持ちを、手続き名だけに限っている
 
@@ -3181,6 +3187,8 @@ POPまでは退避した処置の効果を停止する。退避stackもLINK leve
 実装する。Spring Session JDBCのSTRICT adapterとNON_ATOMIC adapterへ同じ並行・crash・expiry・logout・
 冪等再送contract suiteを適用し、複数instanceで検証する。EIB、BMS snapshot、実CICS比較vectorを追加し、
 G-AR1 / G-AR2 / G-AR3を合格させる。
+
+**2026-12-23 の追記**: `TRANSID` と `LENGTH` のデータ名、`LINK` / `XCTL` の `CHANNEL`、`HANDLE ABEND PROGRAM` を受けるようにした。`LINK` した先の `RETURN` と `XCTL` は 1 つ上の level へ戻る。詳しくは P-201 と設計 82 §9。
 
 ---
 
@@ -3810,7 +3818,7 @@ host の CICS はこの期限の概念を持たず、長い DELAY も待つ。�
 - keyboard 解除と警報は、option と mapset / map の CTRL のどちらかに書いてあれば立てる
 
 **どこがずれうるか**: 記号 cursor に -1 が無いときの位置、データ中の `X'00'` の見せ方、
-複数 map の重ね合わせ、`ERASEAUP` 等の未対応 option は実機と突き合わせていない。
+複数 map の重ね合わせ、`ERASEAUP` は実機と突き合わせていない。
 属性 byte の「印字可能な形」の bit を必須にしたのは、`DFHBMSCA` の定数がその形で書かれる
 という理解による。host がそれを持たない値をどう扱うかは確かめていない。
 
@@ -3831,8 +3839,7 @@ host の CICS はこの期限の概念を持たず、長い DELAY も待つ。�
 
 - `SEND MAP('m') [MAPSET('s')] FROM(x)` と `ERASE` / `DATAONLY` / `MAPONLY` / `CURSOR[(n)]` /
   `FREEKB` / `ALARM` / `FRSET`、`RESP` / `RESP2` / `NOHANDLE` を受ける。`MAPSET` を省けば map 名。
-  `FROM` は `MAPONLY` のとき以外は書くことを求める (省いた FROM を map 名 + `O` で補う規則を
-  確かめていない)。`ERASEAUP`、`ACCUM`、`PAGING`、`CURSOR(データ名)` 等は断る
+  `ACCUM`、`PAGING` 等は断る。省いた `FROM`、`ERASEAUP`、`CURSOR(データ名)` の扱いは P-201 に書いた
 - `SEND TEXT FROM(x)` は 24x80 に収まる長さに限り、既存の画面の上では `ERASE` を求める
 - `SEND CONTROL` の `ERASE` は画面を空にし、それ以外は画面の内容を変えず keyboard・警報・MDT・
   cursor だけを変える。map の無い画面への `CURSOR(n)` は断る
@@ -3943,6 +3950,8 @@ SQLCA の SQLWARN、SQLERRD(1,2,4〜6)、SQLERRM を実 Db2 と突き合わせ�
 
 **解消条件**: 実 Db2 の SQLCA field 値を statement ごとに採る (設計 77 §11 の SQLCA gate)。
 CICS task での SQL COMMIT / ROLLBACK の扱いを決める。WHENEVER と動的 SQL を入れる。
+
+**2026-12-23 の追記**: 動的 SQL、`WHENEVER`、位置づけの更新、VARCHAR などの host variable を入れた (P-202)。
 
 ---
 
@@ -4075,7 +4084,7 @@ PUT で同名の container を置き換えることは公開仕様の記述に�
 
 | 項目 | 内容 |
 | --- | --- |
-| 状態 | 未解決 (2026-09-15)。P-006 の「浮動小数点項目を項目として束ねていない」を部分的に解消 |
+| 状態 | 一部解消 (2026-12-23。実機との突き合わせが残る) |
 | 場所 | `ProgramGenerator.planNumericMove` / `planCompute` / `planStoreFloat`、`Ops.readFloat` / `storeFloat` |
 | 関連要件 | FR-032 |
 
@@ -4107,6 +4116,8 @@ PUT で同名の container を置き換えることは公開仕様の記述に�
 合えば除算とべき乗を浮動小数点の演算 (`HexFloatArithmetic`) で入れる。
 
 **2026-11-11 の追記**: 「除算・べき乗は断る」は、式に浮動小数点の<b>被演算子</b>があるときだけにした。受取側だけが浮動小数点なら、式は固定小数点の規則で評価して最後に入れる。受取側の小数部は短形式 9 桁、長形式 18 桁として中間結果の桁数に数える。ZCVS の ZA121A は 10 の -9 乗の幅で判定しており、桁の違いは問うていなかった (覚え書き 5)。z/OS は指数が整数でないべき乗を浮動小数点で評価するので、末尾の桁は違いうる。
+
+**2026-12-23 の追記**: 除算、べき乗、`ADD` などの文、`ON SIZE ERROR`、`DISPLAY` を入れた。被演算子か受取側に浮動小数点があれば、式の全体を長形式の命令の手順 (`HexFloatArithmetic`) で計算する (Programming Guide "Fixed-point contrasted with floating-point arithmetic")。固定小数点の受取側へは最下位の桁で丸める。`DISPLAY` は `COMP-1` が `-.9(8)E-99`、`COMP-2` が `-.9(17)E-99` の形で、実機と最後の 1 桁が合うかは確かめていない。10 進から HFP への変換は、Zeus が最も近い値に、この処理系は切り捨て (P-018) にしていて、最後の 1 桁が違うことがある。
 
 ## P-128 ENQ / DEQ は region の構成が持つ排他の port で行い、既定は 1 つの JVM の中で効く
 
@@ -4368,8 +4379,8 @@ container の data type (BIT / CHAR) と code page の変換は持たない。
 - SET、SYSID、RBA / XRBA、TOKEN、NOSUSPEND、CONSISTENT / REPEATABLE、DEBKEY / DEBREC、MASSINSERT、browse の UPDATE は断る
 - 命令のたびにデータセットを開いて閉じ、region の中の命令を 1 つの監視で順に通す
 
-**どこがずれうるか**: 実機の VSAM の排他は制御域単位で、ここは record 単位である。NOTOPEN / DISABLED / DUPKEY / LOCKED は
-file の状態や副索引を持たないので返さない。性能は測っていない。
+**どこがずれうるか**: 実機の VSAM の排他は制御域単位で、ここは record 単位である。NOTOPEN / DISABLED / LOCKED は
+file の状態を持たないので返さない。DUPKEY は経路を通した読みで返す (P-203)。性能は測っていない。
 
 **解消条件**: 実機で EIBRCODE、固定長の LENGERR 13 のときの域、総称の browse の終わり、EQUAL の browse の位置づけ直しを採る。
 回復可能な file を UOW と合わせて設計する。
@@ -4463,6 +4474,8 @@ adapter と合わせて設計する。PROTECT を task の境界の commit と�
 実行すると VSTRING の長さが域を越えるとして止まる。BNK1TFN / BNK1CCS の長すぎる LENGTH と同じ扱いである。
 
 **解消条件**: 実機で z/OS の Case-Sev-Ctl の値、VSTRING の長さが域を越えたときの CEEDAYS、区切りの扱いを採る。
+
+**2026-12-23 の追記**: `CEEGMT`、`CEEDCOD`、`CEE3ABD`、`CEESGL`、`CEEGQDT` を足した。`CEEHDLR` / `CEEHDLU` で登録した条件処理プログラムへは、`CEESGL` の条件が新しい登録から順に届く。引き取られず、fc も渡していなければ severity 2 以上を U4038 で打ち切る。データ例外などの異常終了は届かない。続けるには `CEEMRCR` が要り、それは持たない。
 
 ## P-140 非同期 API は 1 つの JVM の中で子を動かし、reply channel は名前を付けて親に置く
 
@@ -5423,6 +5436,8 @@ task の中で SET を繰り返すと、置き場は実行単位が終わるま�
 **解消条件**: POINTER を数として使う資産が見つかれば、記憶域を 1 つの番地空間に並べる設計を検討する。file control / TS / TD /
 RETRIEVE の SET をこの番号で入れる (設計 85 §5.5)。
 
+**2026-12-23 の追記**: 番地を位置の順に並べ、`SET ptr UP BY` / `DOWN BY` で番地をバイト数だけ動かせるようにした。動かした先が同じ記憶域の中なら `SET ADDRESS OF` で参照できる。`ADDRESS OF 表(添字)` も受ける。記憶域の外を指す番地は、参照したときに S0C4 になる。
+
 ## P-149 START の CHANNEL / ATTACH / NOCHECK / SYSID、REQID の無い CANCEL、TS / TD の SYSID と NOSUSPEND を暫定の仕様で変換する
 
 | 項目 | 内容 |
@@ -5534,7 +5549,7 @@ MASSINSERT の昇順の検査、BDAM の複数 record の block、遠隔の SYSI
 **どこがずれうるか**: ホストで項目より長い LENGTH が渡す byte は、翻訳系が並べた記憶域の配置で決まる。この処理系の記憶域の
 並びがホストと違えば、続く byte の値は違う。記憶域の端を越える場合、ホストは隣の記憶域の byte を渡す (あるいは保護例外になる)
 が、ここは binary zero である。SQLDA の SQLVAR の数 (SQLN の最大) と、64 bit の番地を持つ形は確かめていない。動的 SQL
-(PREPARE / DESCRIBE / EXECUTE USING DESCRIPTOR) は無いので、SQLDA は宣言として置くだけである。
+の DESCRIBE / USING DESCRIPTOR はこの形を読み書きする (P-202)。
 
 **解消条件**: 実機で、項目より長い LENGTH の COMMAREA が次の task へ渡す byte を採る。動的 SQL を入れるときに SQLDA を
 OCCURS DEPENDING ON と番地の実体に合わせる。
@@ -6219,3 +6234,100 @@ BASED は参照のたびに POINTER の値で決まる (LRM "BASED attribute")�
 **どこがずれうるか**: 間隔の規則は LRM の配置の規則から読んだもので、ALIGNED の要素を含む構造の配列を実機と突き合わせていない。小構造の配列の中の小構造、BASED・DEFINED・引数の構造の配列、DIMACROSS の中の小構造はまだ断る。LOCATES の場所の取り方 (8 byte の境目、AREA の管理域) は Zeus と同じで、実機の AREA の形ではない (P-197)。
 
 **解消条件**: z/OS の実機で ALIGNED の要素を含む構造の配列の STORAGE と要素の番地を確かめる。断っている形を資産が使っていれば持つ。
+
+## P-201 CICS の LINK level、異常終了の出口、処置の無い condition の abend code
+
+| 項目 | 内容 |
+| --- | --- |
+| 状態 | 暫定 (2026-12-23) |
+| 場所 | 設計 82 §9。`CicsExecution`、`DefaultCicsGateway`、`CicsRuntimeOps`、`CicsResponseCode.abendCode`、`CicsExtendedCommands`、`CicsCounters`、`CicsExtendedParser` |
+| 関連要件 | FR-080, FR-084, FR-160〜FR-163 |
+
+**暫定の扱い**: Zeus と規則を揃えた。根拠は CICS TS の公開文書である。
+
+- `LINK` した先の `RETURN` は 1 つ上の level へ戻り、task を終えない。`XCTL` は同じ level で入れ替わる。以前は LINK した先の `RETURN` が task を終えていた
+- 処置を書いていない condition は、condition の数の順に並ぶ `AEIA`〜`AEIZ`、`AEI0`〜`AEI9`、`AEYA`〜`AEYZ`、`AEY0`〜`AEY9`、`AEXA`〜 で異常終了する。`ENQBUSY` は無視する。異常終了は LINK 元の `HANDLE ABEND` へ届く
+- `HANDLE ABEND PROGRAM` は、登録した level の COMMAREA を渡して動かす。`PUSH HANDLE` / `POP HANDLE` は本当に積み下ろす
+- いちばん上でない level の `RETURN TRANSID` は INVREQ (RESP2 1) になる
+- container の `DELETE` / `MOVE` / browse、`COUNTER` / `DCOUNTER`、`INQUIRE PROGRAM`、`SUSPEND` を受ける。EIBFN は CICS TS 5.5 の function code の表による
+
+**どこがずれうるか**: 98 より大きい condition の abend code は公開の並びから決められない (Zeus は AEIZ、ここでは実行時に失敗する)。`PUSH` の無い `POP` は Zeus が INVREQ、ここでは失敗する。counter は 1 つの JVM の中だけで分け合い、coupling facility は無い。プログラムの検査 (S0C7 など) は `HANDLE ABEND` に届かない (実機は ASRA。Zeus も同じ)。
+
+2026-12-23 に次を足した。
+
+- `GET CONTAINER` の `SET` / `NODATA` (どちらも `FLENGTH` が要る)、`PUT CONTAINER` の `APPEND`。`DATATYPE` などの文字の変換は断る
+- `HANDLE AID`。入力を受け取ったあと、`MAPFAIL` などの condition より先に移る。`RESP` か `NOHANDLE` を書いた命令では移らない。`ANYKEY` は ENTER を含まない。ラベルを書かない鍵は `ANYKEY` があっても移らない (IBM の命令の頁の PF10 の例による。Zeus は `ANYKEY` へ移る)
+- `SEND MAP` の `ERASEAUP`・`DEFAULT`・`CURSOR(データ名)`・データ名の `MAP` / `MAPSET`。省いた `FROM` は map 名 + `O`、省いた `RECEIVE MAP` の `INTO` は map 名 + `I`。`SEND TEXT` の `LENGTH` と改行
+
+省いた `FROM` / `INTO` の規則と、`HANDLE AID` が `MAPFAIL` より先であることは、公開文書の検索では裏付けが取れていない。`ERASE ALTERNATE`、`SEND TEXT` の語の折り返し、map を使わない `SEND` / `RECEIVE` は持たない。
+
+**解消条件**: 実機で上の 5 点を採る。
+
+## P-202 動的 SQL、WHENEVER、SQL の受取側の規則
+
+| 項目 | 内容 |
+| --- | --- |
+| 状態 | 暫定 (2026-12-23) |
+| 場所 | `SqlBlockParser`、`ProcedureBuilder.sqlOf`、`Db2RuntimeOps`、`Db2Execution`、`SqlValueCodec`、`SqlRow`、`SqlConditionException` |
+| 関連要件 | FR-150〜FR-154 |
+
+**暫定の扱い**: Zeus と受ける文の範囲を揃えた。
+
+- `PREPARE s FROM`、`EXECUTE s [USING]`、`EXECUTE IMMEDIATE`、`DECLARE c CURSOR FOR s` と `OPEN c USING`。`PREPARE` は文を覚えるだけなので、文の誤りは `PREPARE` ではなく `EXECUTE` か `OPEN` の SQLCODE に出る。準備していない文は -514、結果を返す文の `EXECUTE` は -518
+- `WHENEVER {NOT FOUND | SQLERROR | SQLWARNING} {CONTINUE | GO TO 段落}`。書いた場所より後ろの SQL に効く
+- `WHERE CURRENT OF`、`FOR UPDATE`、`SET :a = 式`、`VALUES ... INTO`、`WITH`。`MERGE`・`LOCK TABLE`・`SAVEPOINT`・`SET CURRENT ...`・DDL などはそのまま送る
+- host variable に VARCHAR の群 (49 レベル)、`COMP-1` / `COMP-2`、`NATIONAL`、`DISPLAY-1`、`:群.項目` を足した
+- 受取側の規則を例外から SQLCODE に直した。入らない数は -304、標識の無い NULL は -305、開いていない cursor は -501、開いてある cursor の `OPEN` は -502。長い文字は切り詰めて SQLWARN1 と標識に元の長さ、列のほうが多ければ SQLWARN3 を置く。細かい小数は切り捨てる
+- 2 進の受取側は、PICTURE の桁ではなく記憶域の幅まで使う
+
+- `DESCRIBE`、`PREPARE ... INTO`、`EXECUTE` / `OPEN` / `FETCH` の `USING DESCRIPTOR` は SQLDA を読み書きする。列の型は JDBC の情報から SQLTYPE に直す。長さの分からない列と LOB は VARCHAR に見せる
+
+**どこがずれうるか**: SQLDA の SQLTYPE と SQLLEN は、JDBC ドライバの言うことによる。cursor の名前のハイフンは下線に直してデータベースへ告げる。`WHERE CURRENT OF` は Db2 の実機で動かしていない。Spring の構成では `WITH HOLD` を断る。集団をそのまま `INTO` に書く形 (host structure) は両方とも持たない。
+
+**解消条件**: 実 Db2 で上の SQLCODE と SQLWARN、位置づけの更新を確かめる。`DESCRIBE` の答えも突き合わせる。
+
+## P-203 代替索引と経路は、開くたびにデータから導く
+
+| 項目 | 内容 |
+| --- | --- |
+| 状態 | 暫定 (2026-12-23) |
+| 場所 | `AlternateIndexPath`、`Idcams`、`CicsFileControl` |
+| 関連要件 | FR-110, FR-113, FR-137, FR-160 |
+
+**暫定の扱い**: `DEFINE ALTERNATEINDEX` と `DEFINE PATH` は空のファイルとサイドカーの 1 行だけを置く。経路を開くと、基本クラスターのレコードを代替索引の鍵の順に読む。`UNIQUEKEY` / `NONUNIQUEKEY` を書かなければ、同じ鍵を許す (Zeus は一意とする)。CICS の読みは、同じ鍵のレコードがまだ残っていれば DUPKEY を返す。
+
+**どこがずれうるか**: `NOUPGRADE` は受けるが、索引はいつも新しい。`BLDINDEX` を忘れたジョブも通る。ESDS の代替索引は断る。CICS の排他は file の名前ごとなので、経路と基本クラスターを別の名前で更新すると互いに待たない。DUPKEY の RESP2 (140) は IBM の文書では確かめていない。同じ鍵の中の並びは P-087 と同じである。
+
+**解消条件**: 実機で同じ鍵の並び、DUPKEY の RESP2、`NOUPGRADE` の索引を通した読みを採る。
+
+## P-204 JCL の翻訳と結合のステップは、クラスを束ねた独自の形をデータセットに置く
+
+| 項目 | 内容 |
+| --- | --- |
+| 状態 | 暫定 (2026-12-23) |
+| 場所 | 設計 90。`TranslationStep`、`LoadModule`、`LoadLibrary`、`CobolCompileStep`、`PliCompileStep`、`HlasmCompileStep`、`Binder`、`Jcl`、`JclExpander` |
+| 関連要件 | FR-130, FR-131, FR-137 |
+
+**暫定の扱い**: `IGYCRCTL`・`IBMZPLI`・`ASMA90` は `SYSIN` を翻訳し、`SYSLIN` へ `LoadModule` を置く。`IEWL` がそれを束ねて `SYSLMOD` のメンバにし、`STEPLIB` / `JOBLIB` から動かす。復帰コードは誤りが 12、警告が 4、`SYSIN` が無ければ 16。結合は、モジュールやメンバの名前が無ければ 12、知らない制御文は 4 とする。
+
+**どこがずれうるか**: `SYSPRINT` の書式はホストのものではない。`PARM` の指定のうち、翻訳系が知らないものは誤りになる。リストを出すだけの指定は効かない。`SYSLIB` からの取り込みは、クラスの文字定数とメンバの名前を突き合わせるので、呼ばないプログラムを足すことがある。結び付かなかった名前は、結合では報せず、呼んだときに `S806` になる (ホストは IEW2456E を出す)。HLASM の誤りの復帰コードは重さによらず 12 である (ホストは MNOTE や誤りの重さで 8 から 16)。`SYSTERM`、`SYSADATA`、DBRM は書かない。Db2 と CICS の前処理のステップ (`DSNHPC`、`DFHECP1$`) は持たず、翻訳系が直に受ける。
+
+**解消条件**: 実機の `IGYWCLG` と `ASMACLG` で、誤りの種類ごとの復帰コードを採る。
+
+## P-205 Db2 の付属プログラムと LOAD は、JDBC の先のデータベースへ普通の SQL を送る
+
+| 項目 | 内容 |
+| --- | --- |
+| 状態 | 暫定 (2026-12-23) |
+| 場所 | 設計 90。`dev.cobolonjava.db2.batch`、`JdbcStepServices`、`StepServiceProvider`、`Db2Execution.endProgram` |
+| 関連要件 | FR-137, FR-150〜FR-154 |
+
+**暫定の扱い**: Zeus と規則を揃えた。
+
+- `DSNTEP2` / `DSNTEP4` / `DSNTIAD` は文を順に行い、誤りがあっても続ける。復帰コードは警告が 4、誤りが 8、SQLCODE が -8nn か -9nn なら 12 で止まる。誤りが 1 つでもあれば終わりに戻す。`RC0`、`SQLTERM(字)`、`--#SET TERMINATOR` / `ROWS_FETCH` / `ROWS_OUT` / `MAXERRORS` が効く。誤りが 10 を越えれば止める
+- `DSNTIAUL` は列を Db2 の内部形式で並べ、NULL を許す列の後ろに 1 byte を置く。GRAPHIC は UTF-16 で書く
+- LOAD は `INSERT` で入れる。`REPLACE` は `DELETE FROM` である。`RESUME YES` も `REPLACE` も無ければ、空でない表は 8 で断る。入らないレコードは `DISCARDDN` へ書いて 4 を返す。知らない指定は 8 で断る
+
+**どこがずれうるか**: 実 Db2 では動かしていない (試験は H2)。空でない表の 8 と、不採用があるときの 4 は IBM の APAR の記述で確かめた。それ以外の復帰コード、`DSNTEP2` が誤りのあとで戻すこと、`MAXERRORS` の既定は、公開文書の検索では裏付けが取れていない。`SYSPRINT` の書式と文面はそれらしいもので、ホストと同じではない。`ENFORCE NO` と書いても制約は効く。z/OS の表領域などを書いた DDL は、そのまま送る。Zeus は Db2 LUW 向けに落とす。
+
+**解消条件**: 実 Db2 for z/OS で `DSNTIAUL` のレコードと、上の復帰コードを採る。

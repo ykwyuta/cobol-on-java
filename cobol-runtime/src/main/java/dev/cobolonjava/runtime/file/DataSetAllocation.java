@@ -144,6 +144,11 @@ public final class DataSetAllocation {
             // 区分データセットそのものである。どのメンバを読むのか決まっていない
             throw new DataSetOpenException("a partitioned data set is opened by member", path);
         }
+        if (AlternateIndexPath.isIndexOrPath(path)) {
+            // 経路は索引編成として開いたときだけ読める。そちらはここへ来る前に基本クラスターへ替わっている。
+            // 代替索引そのものを開く形は持たない (暫定判断 P-203)
+            return FileStatus.ATTRIBUTE_CONFLICT;
+        }
         if (Files.isReadable(path)) {
             return null;
         }

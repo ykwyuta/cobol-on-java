@@ -60,7 +60,7 @@ parser grammar CobolParser;
                 case SORT: case MERGE: case RELEASE: case RETURN: case EVALUATE: case STOP:
                 case GOBACK: case INSPECT: case STRING: case UNSTRING: case ALTER:
                 case DISPLAY: case NEXT: case EXEC_BLOCK: case INITIATE: case GENERATE:
-                case TERMINATE: case END_PERFORM: case END_EVALUATE: case END_SEARCH:
+                case TERMINATE: case SUPPRESS: case END_PERFORM: case END_EVALUATE: case END_SEARCH:
                     return false;
                 case EQUAL_SIGN: case GREATER_SIGN: case LESS_SIGN:
                 case GREATER_EQUAL_SIGN: case LESS_EQUAL_SIGN: case NOT_EQUAL_SIGN:
@@ -143,7 +143,7 @@ tokens {
     // 報告書節 (要件 FR-214)
     REPORT, REPORTS, RD, DETAIL, HEADING, CONTROL, CONTROLS, FINAL,
     SUM, SOURCE, COLUMN, LIMIT, LIMITS, GROUP, PLUS, LAST, INDICATE,
-    INITIATE, GENERATE, TERMINATE, NUMBER_KEYWORD,
+    INITIATE, GENERATE, TERMINATE, SUPPRESS, PRINTING, REPORTING, NUMBER_KEYWORD,
 
     // 手続き部
     PROCEDURE, MOVE, CORRESPONDING, CORR, OF, IN,
@@ -570,7 +570,7 @@ reportGroupClause
     ;
 
 lineNumberClause
-    : LINE NUMBER_KEYWORD? IS? (PLUS? NUMBER | NEXT PAGE)
+    : LINE NUMBER_KEYWORD? IS? (PLUS? NUMBER (ON? NEXT PAGE)? | NEXT PAGE)
     ;
 
 nextGroupClause
@@ -603,7 +603,7 @@ sourceClause
     ;
 
 sumClause
-    : SUM identifier+ (UPON identifier)? (RESET ON? (FINAL | identifier))?
+    : SUM identifier+ (UPON identifier+)? (RESET ON? (FINAL | identifier))?
     ;
 
 dataDescriptionEntry
@@ -836,6 +836,7 @@ declarativeSection
 useStatement
     : USE GLOBAL? AFTER? STANDARD? (ERROR | EXCEPTION) PROCEDURE ON? useTarget
     | USE FOR? DEBUGGING ON? debugTarget
+    | USE GLOBAL? BEFORE REPORTING IDENTIFIER
     ;
 
 // デバッグの節が何を見張るか (要件 FR-193)。対象は並べて書ける
@@ -927,6 +928,7 @@ statement
     | initiateStatement
     | generateStatement
     | terminateStatement
+    | suppressStatement
     | communicationStatement
     | entryStatement
     ;
@@ -968,6 +970,11 @@ generateStatement
 
 terminateStatement
     : TERMINATE IDENTIFIER+
+    ;
+
+// USE BEFORE REPORTING の節の中だけに書ける
+suppressStatement
+    : SUPPRESS PRINTING?
     ;
 
 moveStatement

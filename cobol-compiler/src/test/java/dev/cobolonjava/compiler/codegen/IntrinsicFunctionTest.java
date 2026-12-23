@@ -301,10 +301,10 @@ class IntrinsicFunctionTest {
     }
 
     @Test
-    @DisplayName("SQRT は 10 進のまま正しく丸める (FR-070, FR-071)")
+    @DisplayName("SQRT の結果は受取項目の桁で四捨五入する (FR-070, FR-071)")
     void squareRootIsRoundedInDecimal() {
         assertEquals("+0002000000", approx("FUNCTION SQRT(4)"));
-        assertEquals("+0001414213", approx("FUNCTION SQRT(2)"));
+        assertEquals("+0001414214", approx("FUNCTION SQRT(2)"));
         assertEquals("+0000000000", approx("FUNCTION SQRT(-1)"), "負の引数は 0 である");
     }
 
@@ -333,8 +333,8 @@ class IntrinsicFunctionTest {
     void meanAndVarianceDivideByTheCount() {
         assertEquals("+0002000000", approx("FUNCTION MEAN(1, 2, 3)"));
         // 母分散である。個数から 1 を引かない
-        assertEquals("+0000666666", approx("FUNCTION VARIANCE(1, 2, 3)"));
-        assertEquals("+0000816496", approx("FUNCTION STANDARD-DEVIATION(1, 2, 3)"));
+        assertEquals("+0000666667", approx("FUNCTION VARIANCE(1, 2, 3)"));
+        assertEquals("+0000816497", approx("FUNCTION STANDARD-DEVIATION(1, 2, 3)"));
     }
 
     @Test
@@ -342,7 +342,7 @@ class IntrinsicFunctionTest {
     void annuityWithoutInterestIsOneOverThePeriods() {
         // NIST CCVS85 が 0.249995 〜 の範囲で判定している値である
         assertEquals("+0000250000", approx("FUNCTION ANNUITY(0, 4)"));
-        assertEquals("+0002912589", approx("FUNCTION ANNUITY(2.9, 4)"),
+        assertEquals("+0002912590", approx("FUNCTION ANNUITY(2.9, 4)"),
                 "CCVS85 は 2.91252 〜 2.91264 の範囲で判定している");
     }
 

@@ -72,20 +72,57 @@ class FloatingPointItemTest {
                 CodePages.DEFAULT.decode(Arrays.copyOfRange(storage, 0, 22)));
     }
 
-    @Test
-    @DisplayName("浮動小数点の除算・べき乗・ADD 系の文・SIZE ERROR・数字編集への転記は断る")
-    void rejectsUnsupportedForms() {
-        for (String[] rejected : List.of(
-                new String[] {"COMPUTE F2 = F1 / 3", "supports only +, - and *"},
-                new String[] {"COMPUTE R = F1 ** 2", "supports only +, - and *"},
-                new String[] {"ADD F1 TO R", "use COMPUTE"},
-                new String[] {"COMPUTE F1 = R ON SIZE ERROR CONTINUE END-COMPUTE", "ON SIZE ERROR"})) {
-            CobolCompiler.Result result = CobolCompiler.standard().compile("FLOATS.cbl",
-                    source(rejected[0], "GOBACK."));
+    private static String run(String... statements) throws ReflectiveOperationException {
+        CobolCompiler.Result result = CobolCompiler.standard().compile("FLOATS.cbl", source(statements));
+        assertTrue(result.succeeded(), result.diagnostics().toString());
+        CobolProgram program = (CobolProgram) new Loader().define(result.className(), result.classFile())
+                .getDeclaredConstructor().newInstance();
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        program.runFresh(dev.cobolonjava.runtime.program.ProgramContext.capturing(sink));
+        return sink.toString(java.nio.charset.StandardCharsets.UTF_8).replace(System.lineSeparator(), "|");
+    }
 
-            assertFalse(result.succeeded(), rejected[0]);
-            assertTrue(result.diagnostics().stream().anyMatch(d -> d.message().contains(rejected[1])),
-                    rejected[0] + " " + result.diagnostics());
-        }
+    @Test
+    @DisplayName("除算とべき乗は浮動小数点で計算し、固定小数点へは四捨五入で入れる")
+    void dividesAndRaisesInFloatingPoint() throws ReflectiveOperationException {
+        assertEquals("+000000000067|+000000000141|+000000000800|", run(
+                "MOVE 2 TO F2",
+                "COMPUTE S = F2 / 3 DISPLAY S",
+                "COMPUTE S = F2 ** 0.5 DISPLAY S",
+                "COMPUTE S = F2 ** 3 DISPLAY S",
+                "GOBACK."));
+    }
+
+    @Test
+    @DisplayName("ADD / SUBTRACT / MULTIPLY / DIVIDE と PERFORM VARYING に浮動小数点を書ける")
+    void arithmeticStatementsAndLoops() throws ReflectiveOperationException {
+        assertEquals("+000000000350|+000000000700|+000000000100|+000000000150|+000000000200|", run(
+                "MOVE 1.5 TO F2 ADD 2 TO F2",
+                "MOVE F2 TO S DISPLAY S",
+                "MULTIPLY 2 BY F2 MOVE F2 TO S DISPLAY S",
+                "DIVIDE 7 INTO F2",
+                "PERFORM VARYING F2 FROM F2 BY 0.5 UNTIL F2 > 2",
+                "MOVE F2 TO S DISPLAY S END-PERFORM",
+                "GOBACK."));
+    }
+
+    @Test
+    @DisplayName("SIZE ERROR は 0 での除算と受取項目のあふれで起き、項目を変えない")
+    void detectsSizeErrors() throws ReflectiveOperationException {
+        assertEquals("DIV|BIG|+000000000500|", run(
+                "MOVE 5 TO F2 MOVE 0 TO F1",
+                "COMPUTE F2 = F2 / F1", "ON SIZE ERROR DISPLAY 'DIV' END-COMPUTE",
+                "COMPUTE R = F2 * 10000", "ON SIZE ERROR DISPLAY 'BIG' END-COMPUTE",
+                "MOVE F2 TO S DISPLAY S",
+                "GOBACK."));
+    }
+
+    @Test
+    @DisplayName("DIVIDE ... REMAINDER に浮動小数点は書けない")
+    void refusesRemainder() {
+        CobolCompiler.Result result = CobolCompiler.standard().compile("FLOATS.cbl",
+                source("DIVIDE F2 BY 3 GIVING R REMAINDER S", "GOBACK."));
+        assertFalse(result.succeeded());
+        assertTrue(result.diagnostics().toString().contains("REMAINDER"), result.diagnostics().toString());
     }
 }

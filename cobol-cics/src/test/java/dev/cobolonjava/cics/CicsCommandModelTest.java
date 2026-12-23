@@ -64,10 +64,24 @@ class CicsCommandModelTest {
         assertThrows(IllegalArgumentException.class,
                 () -> CicsResponseCode.forCondition("ERROR"));
         // NOTFND は公開の表で数 (13) を、NOTOPEN は WRITEQ TD / READQ TD の頁で数 (19) を確かめた。
-        // 返す命令を持たない INVMPSZ は解決しない
         assertEquals(13, CicsResponseCode.forCondition("NOTFND"));
         assertEquals(19, CicsResponseCode.forCondition("NOTOPEN"));
+        // 返す命令を持たない condition も、HANDLE CONDITION には書かれる
+        assertEquals(38, CicsResponseCode.forCondition("INVMPSZ"));
         assertThrows(IllegalArgumentException.class,
-                () -> CicsResponseCode.forCondition("INVMPSZ"));
+                () -> CicsResponseCode.forCondition("NOSUCH"));
+    }
+
+    @Test
+    @DisplayName("処置の無いconditionのabend codeはconditionの数の順に並ぶ (P-201)")
+    void abendCodesFollowTheConditionNumbers() {
+        assertEquals("AEIM", CicsResponseCode.abendCode(13).orElseThrow());
+        assertEquals("AEI0", CicsResponseCode.abendCode(27).orElseThrow());
+        assertEquals("AEI9", CicsResponseCode.abendCode(36).orElseThrow());
+        assertEquals("AEYH", CicsResponseCode.abendCode(44).orElseThrow());
+        assertEquals("AEYQ", CicsResponseCode.abendCode(53).orElseThrow());
+        assertEquals("AEY7", CicsResponseCode.abendCode(70).orElseThrow());
+        assertEquals("AEXL", CicsResponseCode.abendCode(84).orElseThrow());
+        assertEquals(java.util.Optional.empty(), CicsResponseCode.abendCode(110));
     }
 }

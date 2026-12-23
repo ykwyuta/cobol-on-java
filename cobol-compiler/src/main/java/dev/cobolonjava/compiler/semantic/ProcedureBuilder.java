@@ -62,6 +62,8 @@ public final class ProcedureBuilder {
     private boolean inDeclarative;
     /** デバッグの節そのものを読んでいる間は、見張りを仕掛けない。際限なく呼び合う。 */
     private boolean inDebugSection;
+    /** 読んでいる {@code USE BEFORE REPORTING} の節の報告書。ほかの所では {@code null}。 */
+    private ReportDescription reportingFor;
     private final ReportLowering reportLowering;
 
     private ProcedureBuilder(DataLayout layout, List<Diagnostic> diagnostics,
@@ -596,6 +598,9 @@ public final class ProcedureBuilder {
         if (statement instanceof Statement.Sequence sequence) {
             return List.of(sequence.statements());
         }
+        if (statement instanceof Statement.Shared shared) {
+            return List.of(shared.statements());
+        }
         if (statement instanceof Statement.DebugEntry entry) {
             return List.of(entry.body());
         }
@@ -960,6 +965,10 @@ public final class ProcedureBuilder {
         currentSectionName = name;
         boolean outer = inDeclarative;
         boolean outerDebug = inDebugSection;
+        boolean reporting = context.useStatement().REPORTING() != null;
+        if (reporting && !bindReporting(context.useStatement(), name, origin)) {
+            return;
+        }
         inDeclarative = true;
         // 見張られるのは<b>デバッグの節でない</b>宣言節である。USE AFTER ERROR の節は
         // 手続き名で見張れて、DEBUG-CONTENTS は USE PROCEDURE になる (要件 FR-193)。
@@ -974,11 +983,18 @@ public final class ProcedureBuilder {
         } finally {
             inDeclarative = outer;
             inDebugSection = outerDebug;
+            reportingFor = null;
         }
         String last = paragraphs.get(paragraphs.size() - 1).name();
         sections.add(new Section(name, keyOf(name, name), last, true));
         if (debugging) {
             addDebugSection(context, keyOf(name, name), last, origin);
+            return;
+        }
+        if (reporting) {
+            // 入出力の誤りでは動かない。集団を置く文がこの節を呼ぶ
+            reportLowering.useBefore(reportGroupNamed(context.useStatement().IDENTIFIER().getText()),
+                    keyOf(name, name), last);
             return;
         }
 
@@ -1215,6 +1231,8 @@ public final class ProcedureBuilder {
                 && cics.operation() == Statement.CicsOperation.LINK
                 && cics.commarea() != null) {
             out.add(cics.commarea());
+        } else if (statement instanceof Statement.CicsExtended extended) {
+            out.addAll(extended.receivers());
         } else if (statement instanceof Statement.CicsAssign assign) {
             out.add(assign.target());
         } else if (statement instanceof Statement.CicsReceiveMap receive) {
@@ -1297,6 +1315,8 @@ public final class ProcedureBuilder {
             out.add(search.varying());
         } else if (statement instanceof Statement.Sequence sequence) {
             sequence.statements().forEach(child -> out.addAll(receivingOf(child)));
+        } else if (statement instanceof Statement.Shared shared) {
+            shared.statements().forEach(child -> out.addAll(receivingOf(child)));
         } else if (statement instanceof Statement.Perform perform) {
             perform.varying().forEach(varying -> out.add(varying.target()));
         }
@@ -1693,6 +1713,9 @@ public final class ProcedureBuilder {
         if (context.terminateStatement() != null) {
             return terminateOf(context.terminateStatement());
         }
+        if (context.suppressStatement() != null) {
+            return suppressOf(context.suppressStatement());
+        }
         if (context.goToStatement() != null) {
             return goToOf(context.goToStatement());
         }
@@ -1805,6 +1828,8 @@ public final class ProcedureBuilder {
     }
 
     /** プログラムの中で宣言された SQL cursor。DECLARE は OPEN より前に書かれる。 */
+    /** いま効いている WHENEVER。書いた順に効くので、文を組み立てながら入れ替える。 */
+    private Statement.SqlHandlers sqlHandlers = Statement.SqlHandlers.NONE;
     private final Map<String, SqlBlockParser.CursorDeclaration> sqlCursors = new java.util.HashMap<>();
 
     /** データ部に書かれた EXEC SQL の宣言を読む。 */
@@ -1851,6 +1876,10 @@ public final class ProcedureBuilder {
             // precompiler が SQL を照合するための宣言であり、実行時の効果は無い (暫定判断 P-121)
             return new Statement.Continue(origin);
         }
+        if (parsed instanceof SqlBlockParser.Whenever whenever) {
+            sqlHandlers = sqlHandlers.with(whenever.condition(), whenever.target());
+            return new Statement.Continue(origin);
+        }
         if (parsed instanceof SqlBlockParser.CursorDeclaration cursor) {
             if (sqlCursors.putIfAbsent(cursor.cursor(), cursor) != null) {
                 report(origin, "SQL cursor is declared twice: " + cursor.cursor());
@@ -1866,7 +1895,23 @@ public final class ProcedureBuilder {
         if (parsed instanceof SqlBlockParser.Transaction transaction) {
             return new Statement.Sql(transaction.commit() ? Statement.SqlKind.COMMIT
                     : Statement.SqlKind.ROLLBACK, statementId, null, null, null, false,
-                    List.of(), List.of(), sqlca, origin);
+                    List.of(), List.of(), sqlca, sqlHandlers, origin);
+        }
+        if (parsed instanceof SqlBlockParser.Dynamic dynamic) {
+            List<Statement.SqlHost> hosts = sqlHostsOf(dynamic.inputs(), origin);
+            if (hosts != null && dynamic.text() != null) {
+                // 文の源を先に、PREPARE INTO の SQLDA をあとに並べる
+                List<Statement.SqlHost> source = sqlTextOf(dynamic.text(), origin);
+                if (source != null) {
+                    source = new ArrayList<>(source);
+                    source.addAll(hosts);
+                }
+                hosts = source;
+            }
+            // 実行時が先頭の語で動的SQLと見分ける。静的な文は INSERT / UPDATE / DELETE / SELECT で始まる
+            return hosts == null ? null : new Statement.Sql(Statement.SqlKind.EXECUTE, statementId,
+                    dev.cobolonjava.db2.SqlOperation.UPDATE, dynamic.sql(), null, false,
+                    hosts, List.of(), sqlca, sqlHandlers, origin);
         }
         SqlBlockParser.Executable executable = (SqlBlockParser.Executable) parsed;
         String sql = executable.sql();
@@ -1883,6 +1928,14 @@ public final class ProcedureBuilder {
             // cursor の入力は OPEN のときに値を渡す
             inputRefs = executable.operation() == dev.cobolonjava.db2.SqlOperation.OPEN_CURSOR
                     ? declared.inputs() : List.of();
+            if (!executable.inputs().isEmpty()) {
+                if (!sql.startsWith("STATEMENT ")) {
+                    report(origin, "OPEN USING requires a cursor for a prepared statement: "
+                            + executable.cursor());
+                    return null;
+                }
+                inputRefs = executable.inputs();
+            }
         }
         List<Statement.SqlHost> inputs = sqlHostsOf(inputRefs, origin);
         List<Statement.SqlHost> outputs = sqlHostsOf(executable.outputs(), origin);
@@ -1890,7 +1943,29 @@ public final class ProcedureBuilder {
             return null;
         }
         return new Statement.Sql(Statement.SqlKind.EXECUTE, statementId, executable.operation(), sql,
-                executable.cursor(), withHold, inputs, outputs, sqlca, origin);
+                executable.cursor(), withHold, inputs, outputs, sqlca, sqlHandlers, origin);
+    }
+
+    /** 動的SQLの文を持つ項目。固定長の文字か、長さと文字の2つの 49 レベルを持つ群 (VARCHAR)。 */
+    private List<Statement.SqlHost> sqlTextOf(SqlBlockParser.HostRef ref, Origin origin) {
+        Statement.SqlHost host = sqlHostOf(ref, origin);
+        if (host == null) {
+            return null;
+        }
+        if (host.kind() != dev.cobolonjava.db2.Db2RuntimeOps.CHARACTER
+                && host.kind() != dev.cobolonjava.db2.Db2RuntimeOps.VARIABLE_TEXT) {
+            report(origin, "dynamic SQL text must be a character item or a VARCHAR group: " + ref.name());
+            return null;
+        }
+        return List.of(host);
+    }
+
+    /** 2 byte の 2 進の長さと文字を 49 レベルに持つ群 (VARCHAR) か。 */
+    private static boolean isVarchar(DataItem item) {
+        List<DataItem> parts = item.children();
+        return parts.size() == 2 && parts.stream().allMatch(part -> part.level() == 49)
+                && (parts.get(0).usage() == Usage.COMP || parts.get(0).usage() == Usage.COMP_5)
+                && parts.get(0).length() == 2;
     }
 
     private DataReference sqlcaOf(Origin origin) {
@@ -1922,8 +1997,8 @@ public final class ProcedureBuilder {
     /**
      * host variable の形を翻訳時に決める (要件 FR-152)。
      *
-     * <p>固定長文字、パック 10 進、ゾーン 10 進、2 進だけを受ける。VARCHAR の群 (49 レベル) や
-     * 日付型を推測で文字として渡すと、長さや null の扱いが変わるので断る。
+     * <p>固定長の文字、VARCHAR の群 (49 レベル)、国別、2 byte 文字、パック 10 進、ゾーン 10 進、2 進、
+     * 浮動小数点を受ける。ほかの群を文字として渡すと、長さや null の扱いが変わるので断る。
      */
     private Statement.SqlHost sqlHostOf(SqlBlockParser.HostRef ref, Origin origin) {
         DataReference value = resolver.resolveName(ref.name(), origin);
@@ -1931,6 +2006,13 @@ public final class ProcedureBuilder {
             return null;
         }
         DataItem item = value.item();
+        if (ref.descriptor()) {
+            if (item.children().isEmpty()) {
+                report(origin, "an SQLDA must be a group item: " + ref.name());
+                return null;
+            }
+            return new Statement.SqlHost(value, null, dev.cobolonjava.db2.Db2RuntimeOps.DESCRIPTOR, 0, 0, 0);
+        }
         DataCategory category = DataCategory.of(value);
         if (value.constantLength().isEmpty()) {
             report(origin, "SQL host variable must have a fixed length: " + ref.name());
@@ -1940,7 +2022,15 @@ public final class ProcedureBuilder {
         int digits = 0;
         int scale = 0;
         int extra = 0;
-        if (category == DataCategory.ALPHANUMERIC || category == DataCategory.ALPHABETIC) {
+        if (isVarchar(item)) {
+            kind = dev.cobolonjava.db2.Db2RuntimeOps.VARIABLE_TEXT;
+        } else if (item.usage() == Usage.COMP_1 || item.usage() == Usage.COMP_2) {
+            kind = dev.cobolonjava.db2.Db2RuntimeOps.FLOATING;
+        } else if (category == DataCategory.NATIONAL) {
+            kind = dev.cobolonjava.db2.Db2RuntimeOps.NATIONAL;
+        } else if (category == DataCategory.DBCS) {
+            kind = dev.cobolonjava.db2.Db2RuntimeOps.GRAPHIC;
+        } else if (category == DataCategory.ALPHANUMERIC || category == DataCategory.ALPHABETIC) {
             kind = dev.cobolonjava.db2.Db2RuntimeOps.CHARACTER;
         } else if ((category == DataCategory.NUMERIC_INTEGER
                 || category == DataCategory.NUMERIC_NONINTEGER) && item.picture() != null) {
@@ -1998,6 +2088,10 @@ public final class ProcedureBuilder {
             return null;
         }
         try {
+            CicsExtendedParser.Parsed extended = CicsExtendedParser.parse(text);
+            if (extended != null) {
+                return cicsExtendedStatement(extended, origin);
+            }
             CicsBlockParser.Parsed parsed = CicsBlockParser.parse(text);
             if (!parsed.assignments().isEmpty()) {
                 List<Statement> assigns = new ArrayList<>();
@@ -2144,7 +2238,9 @@ public final class ProcedureBuilder {
                     throw new IllegalArgumentException(
                             "RECEIVE MAP INTO must be an alphanumeric or group data area");
                 }
-                return withCicsResponse(new Statement.CicsReceiveMap(spec.map(), spec.mapset(), into, spec.asis(),
+                return withCicsResponse(new Statement.CicsReceiveMap(spec.map(), spec.mapset(),
+                        bmsNameArea(spec.mapData(), "RECEIVE MAP MAP", origin),
+                        bmsNameArea(spec.mapsetData(), "RECEIVE MAP MAPSET", origin), into, spec.asis(),
                         parsed.response() != null || parsed.noHandle(), origin), parsed, origin);
             }
             if (parsed.send() != null) {
@@ -2162,8 +2258,24 @@ public final class ProcedureBuilder {
                                 "SEND FROM must be an alphanumeric or group data area");
                     }
                 }
+                DataReference number = null;
+                if (spec.cursorData() != null) {
+                    number = resolver.resolveName(spec.cursorData(), origin);
+                    if (number == null) {
+                        return null;
+                    }
+                    Usage usage = number.item().usage() == null ? Usage.DISPLAY : number.item().usage();
+                    if (usage != Usage.COMP && usage != Usage.COMP_5 || !DataCategory.of(number).isNumeric()
+                            || number.item().length() != Short.BYTES) {
+                        throw new IllegalArgumentException("SEND " + spec.kind()
+                                + (spec.kind() == Statement.CicsSendKind.TEXT ? " LENGTH" : " CURSOR")
+                                + " must be a halfword binary data area");
+                    }
+                }
                 return withCicsResponse(new Statement.CicsSend(spec.kind(), spec.map(),
-                        spec.mapset(), from, spec.flags(), spec.cursor(),
+                        spec.mapset(), bmsNameArea(spec.mapData(), "SEND MAP MAP", origin),
+                        bmsNameArea(spec.mapsetData(), "SEND MAP MAPSET", origin),
+                        from, spec.flags(), spec.cursor(), number,
                         parsed.response() != null || parsed.noHandle(), origin), parsed, origin);
             }
             if (parsed.handleStackAction() != null) {
@@ -2176,17 +2288,11 @@ public final class ProcedureBuilder {
                         parsed.abendHandlerAction(), handler, origin);
             }
             if (parsed.conditionAction() != null) {
-                for (CicsBlockParser.ConditionSpec condition : parsed.conditions()) {
-                    if (!"PGMIDERR".equals(condition.name())
-                            && !"MAPFAIL".equals(condition.name())
-                            && !"ERROR".equals(condition.name())) {
-                        throw new IllegalArgumentException(
-                                "initial HANDLE/IGNORE CONDITION support is limited to PGMIDERR, MAPFAIL and ERROR");
-                    }
-                }
                 List<Statement> conditions = new ArrayList<>();
                 for (CicsBlockParser.ConditionSpec condition : parsed.conditions()) {
-                    int responseCode = CicsResponseCode.handlerKey(condition.name());
+                    int responseCode = parsed.conditionAction() == Statement.CicsConditionAction.AID
+                            ? CicsBlockParser.aidKey(condition.name())
+                            : CicsResponseCode.handlerKey(condition.name());
                     String handler = condition.target() == null
                             ? null : procedureNameOf(condition.target(), origin);
                     conditions.add(new Statement.CicsCondition(
@@ -2560,13 +2666,71 @@ public final class ProcedureBuilder {
 
     private Statement withCicsResponse(
             Statement command, CicsBlockParser.Parsed parsed, Origin origin) {
-        if (parsed.response() == null) {
+        return withCicsResponse(command, parsed.response(), parsed.response2(), origin);
+    }
+
+    /** optionの並びで渡す命令の、データ名を解決する (暫定判断 P-201)。 */
+    private Statement cicsExtendedStatement(CicsExtendedParser.Parsed parsed, Origin origin) {
+        List<Statement.CicsExtendedOption> options = new ArrayList<>();
+        List<DataReference> receivers = new ArrayList<>();
+        boolean wide = parsed.command().endsWith("DCOUNTER");
+        for (CicsExtendedParser.Option option : parsed.options()) {
+            DataReference data = null;
+            if (option.data() != null) {
+                data = resolver.resolveName(option.data(), origin);
+                if (data == null) {
+                    return null;
+                }
+                String label = parsed.command() + " " + option.name();
+                if (data.constantLength().isEmpty()) {
+                    throw new IllegalArgumentException(label + " must have a compile-time length");
+                }
+                int length = data.constantLength().getAsInt();
+                Usage usage = data.item().usage() == null ? Usage.DISPLAY : data.item().usage();
+                boolean binary = DataCategory.of(data).isNumeric() && (usage == Usage.COMP || usage == Usage.COMP_5);
+                switch (option.kind()) {
+                    case TEXT, TEXT_AREA -> {
+                        if (DataCategory.of(data) != DataCategory.ALPHANUMERIC || length > 16) {
+                            throw new IllegalArgumentException(
+                                    label + " data area must be alphanumeric and at most 16 bytes");
+                        }
+                    }
+                    case NUMBER, NUMBER_AREA -> {
+                        boolean valid = option.name().equals("LENGTH") ? length <= 4
+                                : length == (wide ? 8 : 4);
+                        if (!binary || !valid) {
+                            throw new IllegalArgumentException(label + " must be a "
+                                    + (option.name().equals("LENGTH") ? "halfword or fullword"
+                                            : wide ? "doubleword" : "fullword") + " binary data area");
+                        }
+                    }
+                    case POINTER -> requirePointer(data, label);
+                    default -> {
+                    }
+                }
+                if (option.kind() == CicsExtendedParser.Kind.TEXT_AREA
+                        || option.kind() == CicsExtendedParser.Kind.POINTER
+                        || option.kind() == CicsExtendedParser.Kind.NUMBER_AREA
+                        || option.kind() == CicsExtendedParser.Kind.AREA && parsed.command().equals("LINK")) {
+                    receivers.add(data);
+                }
+            }
+            options.add(new Statement.CicsExtendedOption(option.name(), option.literal(), data));
+        }
+        return withCicsResponse(new Statement.CicsExtended(parsed.command(), options, receivers,
+                parsed.response() != null || parsed.noHandle(), origin),
+                parsed.response(), parsed.response2(), origin);
+    }
+
+    private Statement withCicsResponse(
+            Statement command, String responseName, String response2Name, Origin origin) {
+        if (responseName == null) {
             return command;
         }
-        DataReference response = cicsResponseReceiver(parsed.response(), origin);
-        DataReference response2 = parsed.response2() == null
-                ? null : cicsResponseReceiver(parsed.response2(), origin);
-        if (response == null || (parsed.response2() != null && response2 == null)) {
+        DataReference response = cicsResponseReceiver(responseName, origin);
+        DataReference response2 = response2Name == null
+                ? null : cicsResponseReceiver(response2Name, origin);
+        if (response == null || (response2Name != null && response2 == null)) {
             return null;
         }
         List<Statement> statements = new ArrayList<>();
@@ -2621,6 +2785,19 @@ public final class ProcedureBuilder {
         return withCicsResponse(new Statement.CicsContainer(spec.put(), spec.nameLiteral(), nameData,
                 spec.channelLiteral(), channelData, area, length, spec.lengthLiteral(),
                 parsed.response() != null || parsed.noHandle(), origin), parsed, origin);
+    }
+
+    /** MAP / MAPSET の名前を持つ域。8 byte までの英数字である。書かれていなければ null。 */
+    private DataReference bmsNameArea(String name, String option, Origin origin) {
+        if (name == null) {
+            return null;
+        }
+        DataReference reference = resolver.resolveName(name, origin);
+        if (reference == null || DataCategory.of(reference) != DataCategory.ALPHANUMERIC
+                || reference.constantLength().isEmpty() || reference.constantLength().getAsInt() > 8) {
+            throw new IllegalArgumentException(option + " data area must be alphanumeric and at most 8 bytes");
+        }
+        return reference;
     }
 
     /** channel / container の名前を持つ域は、公開仕様どおり 16 byte の英数字に限る。 */
@@ -2714,6 +2891,9 @@ public final class ProcedureBuilder {
      */
     private Statement initiateOf(CobolParser.InitiateStatementContext context) {
         Origin origin = ReferenceResolver.originOf(context);
+        if (insideReporting("INITIATE", origin)) {
+            return null;
+        }
         List<Statement> body = new ArrayList<>();
         for (org.antlr.v4.runtime.tree.TerminalNode name : context.IDENTIFIER()) {
             ReportDescription report = reportNamed(name.getText(), origin);
@@ -2728,18 +2908,21 @@ public final class ProcedureBuilder {
     /**
      * {@code GENERATE}。
      *
-     * <p>引数は本文の報告集団の名前である。報告書の名前を書く形 (集計だけの報告) は
-     * 制御の切れ目を伴うので、まだ書けない。
+     * <p>引数は本文の報告集団の名前か、報告書の名前である。報告書の名前を書く形 (要約報告) は、
+     * 本文を置かずに切れ目と合計だけを進める。
      */
     private Statement generateOf(CobolParser.GenerateStatementContext context) {
         Origin origin = ReferenceResolver.originOf(context);
+        if (insideReporting("GENERATE", origin)) {
+            return null;
+        }
         String name = context.IDENTIFIER().getText().toUpperCase(Locale.ROOT);
         for (ReportDescription report : reports) {
             ReportGroup group = report.group(name);
             if (group == null) {
                 continue;
             }
-            if (!group.type().isBody()) {
+            if (group.type() != ReportGroup.Type.DETAIL) {
                 report(origin, "GENERATE names a report group that is not a DETAIL group: "
                         + name);
                 return null;
@@ -2751,10 +2934,14 @@ public final class ProcedureBuilder {
             }
             return reportLowering.generate(report, group, file, origin);
         }
-        if (reportNamed(name, null) != null) {
-            report(origin, "GENERATE of a whole report needs CONTROL breaks,"
-                    + " which are not supported yet: " + name);
-            return null;
+        ReportDescription whole = reportNamed(name, null);
+        if (whole != null) {
+            FileDescription file = files.get(whole.file());
+            if (file == null) {
+                report(origin, "the report file is not declared: " + whole.file());
+                return null;
+            }
+            return reportLowering.generate(whole, null, file, origin);
         }
         report(origin, "undefined report group: " + name);
         return null;
@@ -2767,6 +2954,9 @@ public final class ProcedureBuilder {
      */
     private Statement terminateOf(CobolParser.TerminateStatementContext context) {
         Origin origin = ReferenceResolver.originOf(context);
+        if (insideReporting("TERMINATE", origin)) {
+            return null;
+        }
         List<Statement> body = new ArrayList<>();
         for (org.antlr.v4.runtime.tree.TerminalNode name : context.IDENTIFIER()) {
             ReportDescription report = reportNamed(name.getText(), origin);
@@ -2781,6 +2971,60 @@ public final class ProcedureBuilder {
             body.add(reportLowering.terminate(report, file, origin));
         }
         return new Statement.Sequence(body, origin);
+    }
+
+    /** {@code USE BEFORE REPORTING} が名指す集団を確かめ、その報告書を控える。 */
+    private boolean bindReporting(CobolParser.UseStatementContext use, String section, Origin origin) {
+        String name = use.IDENTIFIER().getText().toUpperCase(Locale.ROOT);
+        if (use.GLOBAL() != null) {
+            report(origin, "USE GLOBAL BEFORE REPORTING is not supported yet: " + section);
+            return false;
+        }
+        ReportGroup group = reportGroupNamed(name);
+        if (group == null) {
+            report(origin, "USE BEFORE REPORTING names an undefined report group: " + name);
+            return false;
+        }
+        if (!reportedGroups.add(name)) {
+            report(origin, "a report group can have only one USE BEFORE REPORTING section: " + name);
+            return false;
+        }
+        for (ReportDescription report : reports) {
+            if (report.group(name) != null) {
+                reportingFor = report;
+                break;
+            }
+        }
+        return true;
+    }
+
+    private final Set<String> reportedGroups = new LinkedHashSet<>();
+
+    private ReportGroup reportGroupNamed(String written) {
+        for (ReportDescription report : reports) {
+            ReportGroup group = report.group(written.toUpperCase(Locale.ROOT));
+            if (group != null) {
+                return group;
+            }
+        }
+        return null;
+    }
+
+    /** {@code USE BEFORE REPORTING} の節に報告書の文は書けない。集団を置く途中で、また集団を置くことになる。 */
+    private boolean insideReporting(String verb, Origin origin) {
+        if (reportingFor != null) {
+            report(origin, verb + " cannot appear in a USE BEFORE REPORTING section");
+        }
+        return reportingFor != null;
+    }
+
+    private Statement suppressOf(CobolParser.SuppressStatementContext context) {
+        Origin origin = ReferenceResolver.originOf(context);
+        if (reportingFor == null) {
+            report(origin, "SUPPRESS PRINTING can appear only in a USE BEFORE REPORTING section");
+            return null;
+        }
+        return reportLowering.suppress(reportingFor, origin);
     }
 
     /** 名前で報告書を引く。{@code origin} が {@code null} なら誤りを記録しない。 */
@@ -2814,13 +3058,28 @@ public final class ProcedureBuilder {
     }
 
     /**
+     * 呼び名か、環境名そのもの。{@code UPON} と {@code FROM} には {@code SPECIAL-NAMES} で結んだ
+     * 呼び名のほかに、{@code CONSOLE} や {@code SYSOUT} をそのまま書ける (Language Reference
+     * "DISPLAY statement"・"ACCEPT statement" の environment-name)。
+     */
+    private SpecialNames.FunctionName deviceOf(String name) {
+        SpecialNames.FunctionName function = specialNames.mnemonic(name);
+        if (function != null) {
+            return function;
+        }
+        SpecialNames.FunctionName device = SpecialNames.FunctionName.of(name);
+        return device == null || device.isCarriageControl()
+                || device == SpecialNames.FunctionName.SYSERR ? null : device;
+    }
+
+    /**
      * {@code DISPLAY ... UPON 呼び名} の行き先 (要件 FR-135)。
      *
      * <p>呼び名は環境部の {@code SPECIAL-NAMES} で機能名と結び付ける。読み取る側の機能名を
      * 書いていれば誤りである。
      */
     private SpecialNames.FunctionName outputOf(String mnemonic, Origin origin) {
-        SpecialNames.FunctionName function = specialNames.mnemonic(mnemonic);
+        SpecialNames.FunctionName function = deviceOf(mnemonic);
         if (function == null) {
             report(origin, "undefined mnemonic name: " + mnemonic
                     + "; declare it in SPECIAL-NAMES");
@@ -3439,7 +3698,7 @@ public final class ProcedureBuilder {
         if (from != null) {
             if (from.identifier() != null) {
                 String mnemonic = from.identifier().getText();
-                SpecialNames.FunctionName function = specialNames.mnemonic(mnemonic);
+                SpecialNames.FunctionName function = deviceOf(mnemonic);
                 if (function == null) {
                     report(origin, "undefined mnemonic name: " + mnemonic
                             + "; declare it in SPECIAL-NAMES");
@@ -3800,10 +4059,15 @@ public final class ProcedureBuilder {
         }
         boolean stepping = context.TO() == null;
         List<Statement.Arithmetic.Target> targets = new ArrayList<>();
+        List<DataReference> stepped = new ArrayList<>();
         for (CobolParser.IdentifierContext identifier : context.identifier()) {
             DataReference reference = resolver.resolve(identifier);
             if (reference == null) {
                 return null;
+            }
+            if (stepping && reference.item().isPointer() && !reference.item().isEntryPointer()) {
+                stepped.add(reference);
+                continue;
             }
             if (reference.item().isPointer()) {
                 // 番地を持たないので、置けるのは NULL だけである (暫定判断 P-123)
@@ -3846,11 +4110,36 @@ public final class ProcedureBuilder {
             }
             return moves.size() == 1 ? moves.get(0) : new Statement.Sequence(moves, origin);
         }
+        if (!stepped.isEmpty()) {
+            if (!targets.isEmpty()) {
+                report(origin, "SET UP/DOWN BY must not mix POINTER items and index names");
+                return null;
+            }
+            if (!isSteppingAmount(value)) {
+                report(origin, "SET UP/DOWN BY of a POINTER item requires an integer");
+                return null;
+            }
+            return new Statement.StepPointer(List.copyOf(stepped), value, context.UP() == null, origin);
+        }
         Statement.Arithmetic.Operator operator = context.UP() != null
                 ? Statement.Arithmetic.Operator.ADD
                 : Statement.Arithmetic.Operator.SUBTRACT;
         return new Statement.Arithmetic(Statement.Arithmetic.Operator.ADD, List.of(value),
                 operator, targets, null, origin);
+    }
+
+    /** POINTER を動かす量に書けるのは整数だけである。 */
+    private static boolean isSteppingAmount(Operand value) {
+        if (value instanceof Operand.Literal literal) {
+            return literal.value() instanceof LiteralValue.Number number
+                    && number.value().toBigDecimal().stripTrailingZeros().scale() <= 0;
+        }
+        if (value instanceof Operand.Reference reference) {
+            DataItem item = reference.reference().item();
+            return DataCategory.of(reference.reference()).isNumeric() && !item.isPointer()
+                    && item.picture() != null && item.picture().scale() <= 0;
+        }
+        return value instanceof Operand.Function;
     }
 
     private Statement conditionNameMove(CobolParser.IdentifierContext context, String name,
@@ -5693,9 +5982,7 @@ public final class ProcedureBuilder {
      */
     private boolean isAddressOf(CobolParser.IdentifierContext context) {
         return context != null
-                && context.subscripts() == null
-                && context.referenceModifier() == null
-                && context.qualifiedDataName().dataName().size() == 2
+                && context.qualifiedDataName().dataName().size() >= 2
                 && context.qualifiedDataName().dataName(0).getText().equalsIgnoreCase("ADDRESS")
                 && layout.findAll("ADDRESS").isEmpty();
     }
@@ -5772,17 +6059,11 @@ public final class ProcedureBuilder {
     }
 
     private DataReference addressTarget(CobolParser.IdentifierContext context, Origin origin) {
-        String name = context.qualifiedDataName().dataName(1).getText().toUpperCase(Locale.ROOT);
-        return resolver.resolveName(name, origin);
+        return resolver.resolveSpecialRegister(context);
     }
 
     private DataReference lengthOfReference(CobolParser.IdentifierContext context, Origin origin) {
-        if (context.qualifiedDataName().dataName().size() != 2) {
-            report(origin, "LENGTH OF a qualified name is not supported yet");
-            return null;
-        }
-        String name = context.qualifiedDataName().dataName(1).getText().toUpperCase(Locale.ROOT);
-        return resolver.resolveName(name, origin);
+        return resolver.resolveLengthOf(context, origin);
     }
 
     private Operand lengthOfOperand(CobolParser.IdentifierContext context, Origin origin) {
@@ -5807,7 +6088,10 @@ public final class ProcedureBuilder {
                     List.of(new Expression.Value(new Operand.Reference(reference))),
                     Intrinsic.Result.INTEGER, origin);
         }
-        return new Operand.Literal(numberOf(reference.constantLength().getAsInt()));
+        // LENGTH OF は PIC 9(9) の整数である。DISPLAY や英数字への転記では 9 桁になる
+        int length = reference.constantLength().getAsInt();
+        return new Operand.Literal(new LiteralValue.Number(
+                ((LiteralValue.Number) numberOf(length)).value(), String.format("%09d", length)));
     }
 
     private static boolean hasDependingTable(DataItem item) {

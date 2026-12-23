@@ -50,6 +50,7 @@ public final class CobolJavaSource {
     private final SpecialNames specialNames;
     private final byte[] initialStorage;
     private final String trunc;
+    private final boolean displaySeparate;
     private final int arithmeticDigits;
     private final int classSigns;
     private final boolean rangeChecks;
@@ -78,6 +79,7 @@ public final class CobolJavaSource {
         this.specialNames = specialNames;
         this.initialStorage = initialStorage;
         trunc = ProgramGenerator.truncMode(options);
+        displaySeparate = ProgramGenerator.displaySeparate(options);
         arithmeticDigits = options.intermediateDigits();
         classSigns = ProgramGenerator.classSigns(options);
         rangeChecks = options.subscriptRangeChecks();
@@ -536,8 +538,7 @@ public final class CobolJavaSource {
         DataItem item = workingStorageItem(reference);
         int zeros = ProgramGenerator.scalingZerosOf(item);
         if (convert && DataCategory.of(reference) == DataCategory.NUMERIC_INTEGER
-                && usage(item) == Usage.DISPLAY
-                && (item.picture().signPosition().isSigned() || zeros > 0)) {
+                && (usage(item) != Usage.DISPLAY || item.picture().signPosition().isSigned() || zeros > 0)) {
             String digits = "Ops.readUnsignedDigits(%s, storage, %s, CodePages.DEFAULT)"
                     .formatted(numericShape(numericItem(reference)), offset(reference));
             return zeros == 0 ? digits
@@ -1127,13 +1128,20 @@ public final class CobolJavaSource {
             }
             if (category.isNumeric()) {
                 DataItem item = numericItem(reference.reference());
-                if (usage(item) == Usage.DISPLAY) {
+                boolean separate = displaySeparate && ProgramGenerator.hasSign(item);
+                if (usage(item) == Usage.DISPLAY && !(separate && !item.signPosition().isSeparate())) {
                     return readBytes(reference.reference());
                 }
                 String shape = "DISPLAY_" + names.item(item);
                 numericFields.putIfAbsent(shape,
-                        "NumericItem.of(" + JavaSource.literal(item.picture().source()) + ", Usage.DISPLAY)");
-                return "Ops.displayForm(" + readNumeric(reference.reference()) + ", " + shape + ")";
+                        "NumericItem.of(" + JavaSource.literal(ProgramGenerator.displayPicture(item, trunc))
+                                + ", Usage.DISPLAY)");
+                if (usage(item) == Usage.COMP_3) {
+                    return "Ops.displayPacked(%s, storage, %s, %s, %s)".formatted(numericShape(item),
+                            offset(reference.reference()), shape, separate);
+                }
+                return (separate ? "Ops.displaySeparate(" : "Ops.displayForm(")
+                         + readNumeric(reference.reference()) + ", " + shape + ")";
             }
         }
         return bytes(operand);

@@ -348,6 +348,33 @@ class CicsGenerationTest {
     }
 
     @Test
+    @DisplayName("PUT CONTAINER APPENDは後ろに足し、GET CONTAINERのNODATAは長さだけ、SETは番地を返す")
+    void appendsToContainersAndReadsThemThroughPointers() {
+        GeneratedLoader loader = new GeneratedLoader();
+        Supplier<CobolProgram> program = compile(loader, "CONTPGM", List.of(
+                "MOVE '000042' TO WS-QTIME",
+                "EXEC CICS PUT CONTAINER('C1') CHANNEL('CH1') FROM(WS-GRP) FLENGTH(4) APPEND END-EXEC",
+                "EXEC CICS PUT CONTAINER('C1') CHANNEL('CH1') FROM(WS-GRP) APPEND END-EXEC",
+                "EXEC CICS GET CONTAINER('C1') CHANNEL('CH1') NODATA FLENGTH(WS-FLEN) END-EXEC",
+                "IF WS-FLEN = 10 MOVE 'N' TO LK-AREA(1:1) END-IF",
+                "MOVE 0 TO WS-FLEN",
+                "EXEC CICS GET CONTAINER('C1') CHANNEL('CH1') SET(WS-PTR) FLENGTH(WS-FLEN) END-EXEC",
+                "SET ADDRESS OF LK-REC TO WS-PTR",
+                "IF LK-REC = '000000' AND WS-FLEN = 10 MOVE 'S' TO LK-AREA(2:1) END-IF",
+                "EXEC CICS GET CONTAINER('C2') CHANNEL('CH1') NODATA FLENGTH(WS-FLEN) RESP(WS-RESP) END-EXEC",
+                "IF WS-RESP = DFHRESP(CONTAINERERR) MOVE 'E' TO LK-AREA(3:1) END-IF"));
+        ProgramCatalog catalog = ProgramCatalog.builder().cobolProgram("CONTPGM", program).build();
+        TaskCompletion result = new CobolCicsTaskProgram(
+                CobolRuntime.builder(catalog).classLoader(loader).build(), 2,
+                dev.cobolonjava.cics.CicsEnvironment.unconfigured())
+                .execute(new CicsTransactionDefinition(TransId.of("TX01"), ProgramId.of("CONTPGM"),
+                                Duration.ofSeconds(5), 16, 0, 0, 0, true),
+                        CicsPayload.ofCommarea(CodePages.DEFAULT.encode("INIT")), task(), (action, ignored) -> { });
+
+        assertEquals("NSET", CodePages.DEFAULT.decode(result.payload().commarea()));
+    }
+
+    @Test
     @DisplayName("生成COBOLが一時記憶と一時データのキューへ書いて読み、ITEMERRとQZEROを受け取る")
     void runsTemporaryStorageAndTransientDataQueues() {
         GeneratedLoader loader = new GeneratedLoader();
@@ -798,8 +825,11 @@ class CicsGenerationTest {
         assertEquals("ABCE", CodePages.DEFAULT.decode(result.payload().commarea()));
         assertRejected("EXEC CICS GET CONTAINER('C1') INTO(WS-SHORT) FLENGTH(3) END-EXEC",
                 "GET CONTAINER FLENGTH requires a data name");
-        assertRejected("EXEC CICS PUT CONTAINER('C1') FROM(WS-SHORT) APPEND END-EXEC",
-                "unsupported PUT CONTAINER option: APPEND");
+        assertRejected("EXEC CICS GET CONTAINER('C1') SET(WS-GRP) FLENGTH(WS-FLEN) END-EXEC",
+                "GET CONTAINER SET must be a POINTER data area");
+        assertRejected("EXEC CICS GET CONTAINER('C1') NODATA END-EXEC", "GET CONTAINER requires FLENGTH");
+        assertRejected("EXEC CICS GET CONTAINER('C1') INTO(WS-GRP) NODATA FLENGTH(WS-FLEN) END-EXEC",
+                "unsupported GET CONTAINER option: INTO");
         assertRejected("EXEC CICS PUT CONTAINER(WS-PGM) FROM(WS-SHORT) END-EXEC",
                 "CONTAINER data area must be a 16-byte alphanumeric item");
     }
@@ -1375,6 +1405,108 @@ class CicsGenerationTest {
         assertEquals("B222", failure.code().value());
     }
 
+    /** programを登録し、最初のものをTX01として動かす。COMMAREAは4 byteで返す。 */
+    private static String runTask(GeneratedLoader loader, java.util.Map<String, List<String>> programs, String first) {
+        ProgramCatalog.Builder catalog = ProgramCatalog.builder();
+        programs.forEach((name, lines) -> catalog.cobolProgram(name, compile(loader, name, lines)));
+        CicsTransactionDefinition definition = new CicsTransactionDefinition(
+                TransId.of("TX01"), ProgramId.of(first), Duration.ofSeconds(5), 16, 0, 0, 0, true);
+        TaskCompletion result = new CobolCicsTaskProgram(
+                CobolRuntime.builder(catalog.build()).classLoader(loader).build(), 4)
+                .execute(definition, CicsPayload.ofCommarea(CodePages.DEFAULT.encode("INIT")),
+                        task(), (action, ignored) -> { });
+        return CodePages.DEFAULT.decode(result.payload().commarea());
+    }
+
+    @Test
+    @DisplayName("LINK先のRETURNとXCTLは1つ上のlevelへ戻り、taskを終えない (P-201)")
+    void returnAndXctlStayInTheirLinkLevel() {
+        assertEquals("OK10", runTask(new GeneratedLoader(), java.util.Map.of(
+                "LVMAIN", List.of(
+                        "EXEC CICS LINK PROGRAM('LVCHILD') COMMAREA(LK-AREA) LENGTH(4) END-EXEC",
+                        "IF LK-AREA = 'CHLD' AND EIBCALEN = 4 MOVE 'OK10' TO LK-AREA END-IF",
+                        "GOBACK"),
+                "LVCHILD", List.of(
+                        "MOVE 'CHLD' TO LK-AREA",
+                        "EXEC CICS XCTL PROGRAM('LVNEXT') END-EXEC"),
+                "LVNEXT", List.of(
+                        "EXEC CICS RETURN TRANSID('TX02') RESP(WS-RESP) END-EXEC",
+                        "IF WS-RESP NOT = 16 OR EIBCALEN NOT = 0 "
+                                + "EXEC CICS ABEND ABCODE('BAD1') END-EXEC END-IF",
+                        "EXEC CICS RETURN END-EXEC")), "LVMAIN"));
+    }
+
+    @Test
+    @DisplayName("処置の無いconditionはAEIxで異常終了し、LINK元のHANDLE ABENDへ届く (P-201)")
+    void unhandledConditionReachesAbendExit() {
+        assertEquals("AEI0", runTask(new GeneratedLoader(), java.util.Map.of(
+                "AEMAIN", List.of(
+                        "EXEC CICS HANDLE ABEND LABEL(ON-ABEND) END-EXEC",
+                        "EXEC CICS LINK PROGRAM('AECHILD') END-EXEC",
+                        "GOBACK",
+                        "ON-ABEND",
+                        "EXEC CICS ASSIGN ABCODE(LK-AREA) END-EXEC",
+                        "GOBACK"),
+                "AECHILD", List.of(
+                        "EXEC CICS LINK PROGRAM('NOWHERE') END-EXEC",
+                        "GOBACK")), "AEMAIN"));
+    }
+
+    @Test
+    @DisplayName("HANDLE ABEND PROGRAMは登録したlevelのCOMMAREAを持って代わりに動く (P-201)")
+    void abendProgramReplacesTheFailedProgram() {
+        java.util.Map<String, List<String>> programs = java.util.Map.of(
+                "HPMAIN", List.of(
+                        "EXEC CICS LINK PROGRAM('HPCHILD') COMMAREA(LK-AREA) LENGTH(4) END-EXEC",
+                        "IF LK-AREA = 'B123' MOVE 'BACK' TO LK-AREA END-IF",
+                        "GOBACK"),
+                "HPCHILD", List.of(
+                        "EXEC CICS HANDLE ABEND PROGRAM('HPEXIT') END-EXEC",
+                        "EXEC CICS LINK PROGRAM('HPDEEP') END-EXEC",
+                        "MOVE 'FAIL' TO LK-AREA",
+                        "GOBACK"),
+                "HPDEEP", List.of(
+                        "EXEC CICS ABEND ABCODE('B123') END-EXEC"),
+                "HPEXIT", List.of(
+                        "EXEC CICS ASSIGN ABCODE(LK-AREA) END-EXEC",
+                        "EXEC CICS RETURN END-EXEC"));
+        assertEquals("BACK", runTask(new GeneratedLoader(), programs, "HPMAIN"));
+        // いちばん上のlevelなら、exit programのRETURNでtaskが正常に終わる
+        assertEquals("", runTask(new GeneratedLoader(), programs, "HPCHILD"));
+    }
+
+    @Test
+    @DisplayName("CHANNELつきのLINK、containerの移動と一覧、counter、SUSPEND (P-201)")
+    void runsExtendedCommands() {
+        assertEquals("PASS", runTask(new GeneratedLoader(), java.util.Map.of(
+                "EXMAIN", List.of(
+                        "EXEC CICS PUT CONTAINER('ONE') CHANNEL('CH1') FROM(LK-AREA) END-EXEC",
+                        "EXEC CICS LINK PROGRAM('EXCHILD') CHANNEL('CH1') END-EXEC",
+                        "EXEC CICS GET CONTAINER('TWO') CHANNEL('CH1') INTO(LK-AREA) RESP(WS-RESP) END-EXEC",
+                        "IF WS-RESP = 0 AND LK-AREA = 'INIT' MOVE 'PASS' TO LK-AREA "
+                                + "ELSE MOVE 'FAIL' TO LK-AREA END-IF",
+                        "EXEC CICS INQUIRE PROGRAM('NOWHERE') RESP(WS-RESP) END-EXEC",
+                        "IF WS-RESP NOT = 27 MOVE 'INQP' TO LK-AREA END-IF",
+                        "GOBACK"),
+                "EXCHILD", List.of(
+                        "EXEC CICS MOVE CONTAINER('ONE') AS('TWO') END-EXEC",
+                        "EXEC CICS DELETE CONTAINER('ONE') RESP(WS-RESP) END-EXEC",
+                        "IF WS-RESP NOT = 110 EXEC CICS ABEND ABCODE('B110') END-EXEC END-IF",
+                        "EXEC CICS STARTBROWSE CONTAINER BROWSETOKEN(WS-RESP2) END-EXEC",
+                        "EXEC CICS GETNEXT CONTAINER(WS-CONT) BROWSETOKEN(WS-RESP2) END-EXEC",
+                        "IF WS-CONT NOT = 'TWO' EXEC CICS ABEND ABCODE('BTWO') END-EXEC END-IF",
+                        "EXEC CICS GETNEXT CONTAINER(WS-CONT) BROWSETOKEN(WS-RESP2) RESP(WS-RESP) END-EXEC",
+                        "IF WS-RESP NOT = 83 EXEC CICS ABEND ABCODE('BEND') END-EXEC END-IF",
+                        "EXEC CICS ENDBROWSE CONTAINER BROWSETOKEN(WS-RESP2) END-EXEC",
+                        "EXEC CICS SUSPEND END-EXEC",
+                        "EXEC CICS DEFINE COUNTER('SEQ') VALUE(5) MAXIMUM(6) END-EXEC",
+                        "EXEC CICS GET COUNTER('SEQ') VALUE(WS-RESP2) INCREMENT(2) END-EXEC",
+                        "IF WS-RESP2 NOT = 5 EXEC CICS ABEND ABCODE('BVAL') END-EXEC END-IF",
+                        "EXEC CICS GET COUNTER('SEQ') VALUE(WS-RESP2) RESP(WS-RESP) END-EXEC",
+                        "IF WS-RESP NOT = 72 EXEC CICS ABEND ABCODE('BSUP') END-EXEC END-IF",
+                        "EXEC CICS RETURN END-EXEC")), "EXMAIN"));
+    }
+
     @Test
     @DisplayName("ABENDの予約code、未定義のABCODEデータ名、重複flagを翻訳時に拒否する")
     void rejectsUnsupportedAbendForms() {
@@ -1384,8 +1516,6 @@ class CicsGenerationTest {
                 "undefined data item: WS-CODE");
         assertRejected("EXEC CICS ABEND CANCEL CANCEL END-EXEC",
                 "duplicate EXEC CICS option");
-        assertRejected("EXEC CICS HANDLE ABEND PROGRAM('EXITPGM') END-EXEC",
-                "accepts LABEL, CANCEL, or RESET");
         assertRejected("EXEC CICS HANDLE ABEND LABEL(NOWHERE) END-EXEC",
                 "undefined CICS abend handler");
         assertRejected("EXEC CICS HANDLE ABEND CANCEL RESET END-EXEC",
@@ -1662,9 +1792,10 @@ class CicsGenerationTest {
                 "MOVE 'FAIL' TO LK-AREA",
                 "GOBACK"));
 
-        CicsTaskStateException failure = assertThrows(
-                CicsTaskStateException.class,
+        CicsAbend failure = assertThrows(
+                CicsAbend.class,
                 () -> execute(loader, "PUSHSUSP", program));
+        assertEquals("AEI0", failure.code().value());
 
         assertTrue(failure.getMessage().contains("RESP=27"));
     }
@@ -1696,9 +1827,10 @@ class CicsGenerationTest {
                 "ON-ERROR",
                 "GOBACK"));
 
-        CicsTaskStateException failure = assertThrows(
-                CicsTaskStateException.class,
+        CicsAbend failure = assertThrows(
+                CicsAbend.class,
                 () -> execute(loader, "RSTMAIN", program));
+        assertEquals("AEI0", failure.code().value());
 
         assertTrue(failure.getMessage().contains("RESP=27"));
     }
@@ -1716,9 +1848,10 @@ class CicsGenerationTest {
                 "MOVE 'FAIL' TO LK-AREA",
                 "GOBACK"));
 
-        CicsTaskStateException failure = assertThrows(
-                CicsTaskStateException.class,
+        CicsAbend failure = assertThrows(
+                CicsAbend.class,
                 () -> execute(loader, "DEFMAIN", program));
+        assertEquals("AEI0", failure.code().value());
 
         assertTrue(failure.getMessage().contains("RESP=27"));
     }
@@ -1745,7 +1878,7 @@ class CicsGenerationTest {
                 TransId.of("TX01"), ProgramId.of("LVLMAIN"), Duration.ofSeconds(5),
                 16, 0, 0, 0, true);
 
-        CicsTaskStateException failure = assertThrows(CicsTaskStateException.class,
+        CicsAbend failure = assertThrows(CicsAbend.class,
                 () -> new CobolCicsTaskProgram(
                         CobolRuntime.builder(catalog).classLoader(loader).build(), 2)
                         .execute(definition,
@@ -1794,13 +1927,10 @@ class CicsGenerationTest {
     @Test
     @DisplayName("未対応condition、存在しないhandler、複数conditionを翻訳時に拒否する")
     void rejectsUnsupportedConditionHandlerForms() {
-        assertRejected("EXEC CICS HANDLE CONDITION NOTFND(ON-ERROR) END-EXEC",
-                "limited to PGMIDERR");
+        assertRejected("EXEC CICS HANDLE CONDITION NOSUCH(NOWHERE) END-EXEC",
+                "unsupported CICS condition name: NOSUCH");
         assertRejected("EXEC CICS HANDLE CONDITION PGMIDERR(NOWHERE) END-EXEC",
                 "undefined CICS condition handler");
-        assertRejected("EXEC CICS HANDLE CONDITION PGMIDERR(ON-ERROR) "
-                        + "NOTFND(ON-ERROR) END-EXEC",
-                "limited to PGMIDERR, MAPFAIL and ERROR");
         assertRejected("EXEC CICS IGNORE CONDITION PGMIDERR(ON-ERROR) END-EXEC",
                 "does not accept a handler paragraph");
         assertRejected("EXEC CICS HANDLE CONDITION PGMIDERR(ON-ERROR) "
@@ -1848,9 +1978,8 @@ class CicsGenerationTest {
     @Test
     @DisplayName("未分類のDFHRESP condition名を推測せず翻訳時に拒否する")
     void rejectsUnsupportedDfhrespCondition() {
-        // NOTFND や NOTOPEN は公開の頁で数を確かめたので受ける。返す命令を持たない INVMPSZ は断る
-        assertRejected("IF EIBRESP = DFHRESP(INVMPSZ) CONTINUE",
-                "unsupported CICS condition name: INVMPSZ");
+        assertRejected("IF EIBRESP = DFHRESP(NOSUCH) CONTINUE",
+                "unsupported CICS condition name: NOSUCH");
     }
 
     @Test
@@ -1938,6 +2067,7 @@ class CicsGenerationTest {
                 "01 WS-RESP PIC S9(8) COMP.",
                 "01 WS-RESP2 PIC S9(8) COMP.",
                 "01 WS-ABCODE PIC X(4).",
+                "01 WS-CONT PIC X(16).",
                 "01 WS-SHORT PIC X(3).",
                 "01 WS-PGM PIC X(8).",
                 "01 WS-APPL PIC X(8).",
@@ -1945,7 +2075,6 @@ class CicsGenerationTest {
                 "01 WS-DATE PIC X(10).",
                 "01 WS-TIME PIC 9(6).",
                 "01 WS-CHAN PIC X(16).",
-                "01 WS-CONT PIC X(16).",
                 "01 WS-FLEN PIC S9(8) COMP.",
                 "01 WS-LEN PIC S9(4) COMP.",
                 "01 WS-CHILD PIC X(16).",
@@ -1955,9 +2084,10 @@ class CicsGenerationTest {
                 "01 WS-GRP.",
                 "   03 WS-QTIME PIC 9(6).",
                 "LINKAGE SECTION.",
-                "01 LK-AREA PIC X(4).",
+                "01 DFHCOMMAREA.",
+                "   03 LK-AREA PIC X(4).",
                 "01 LK-REC PIC X(6).",
-                "PROCEDURE DIVISION USING LK-AREA.",
+                "PROCEDURE DIVISION USING DFHCOMMAREA.",
                 "MAIN-START."));
         procedure.forEach(line -> addWrapped(source, line + "."));
         return CobolCompiler.standard().compile(programId + ".cbl", source.stream()

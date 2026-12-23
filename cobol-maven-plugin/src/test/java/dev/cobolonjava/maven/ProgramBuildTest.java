@@ -453,7 +453,7 @@ class ProgramBuildTest {
         assertTrue(directJava.contains("for (int iteration1 = 0; iteration1 < limit1; iteration1++)"));
         assertTrue(directJava.contains(".withTruncMode(TruncMode.BIN)"));
         assertTrue(directJava.contains("Ops.compareNumeric("));
-        assertTrue(directJava.contains("Ops.displayForm(Ops.readNumeric(NUMERIC_WS_PACKED"));
+        assertTrue(directJava.contains("Ops.displayPacked(NUMERIC_WS_PACKED"));
         assertTrue(directJava.contains("for (Ops.store("));
         assertTrue(directJava.contains("Ops.storeChecked("));
         assertTrue(directJava.contains("Ops.divide("));

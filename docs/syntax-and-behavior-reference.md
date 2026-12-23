@@ -591,8 +591,9 @@ EXEC CICS FREE CHILD(X(16)項目) END-EXEC
 
 #### `EXEC SQL` (Db2 連携)
 
-- `SELECT ... INTO ... FROM`、`INSERT`、`UPDATE`、`DELETE`、`DECLARE c CURSOR FOR SELECT`、`OPEN` / `FETCH ... INTO` / `CLOSE`、`COMMIT [WORK]` / `ROLLBACK [WORK]`、`DECLARE t TABLE` を翻訳します。host variable (`:名前`、`:名前:標識`) は固定長文字・COMP-3・ゾーン 10 進・2 進に限ります。結果は SQLCA の SQLCODE / SQLSTATE / SQLERRD(3) に置きます。動的 SQL、`WHENEVER`、`WHERE CURRENT OF`、`FOR UPDATE` は未対応です (暫定判断 P-121)。
-- `EXEC SQL INCLUDE 名前 END-EXEC` は前処理で `COPY 名前` と同じに取り込みます。`SQLCA` は置き場に無ければ公開の宣言 (136 byte) から作ります。`SQLDA` は公開文書の欄の説明から作った暫定の形 (SQLVAR 750 個、番地は 4 byte の POINTER) で置きます。動的 SQL が無いので宣言として置くだけです (暫定判断 P-146)。
+- `SELECT ... INTO ... FROM`、`INSERT`、`UPDATE`、`DELETE`、`DECLARE c CURSOR FOR SELECT`、`OPEN` / `FETCH ... INTO` / `CLOSE`、`COMMIT [WORK]` / `ROLLBACK [WORK]`、`DECLARE t TABLE` を翻訳します。host variable (`:名前`、`:名前:標識`) は固定長文字・COMP-3・ゾーン 10 進・2 進と、次の項の形を受けます。結果は SQLCA の SQLCODE / SQLSTATE / SQLERRD(3) に置きます。(暫定判断 P-121)。
+- 動的 SQL (`PREPARE`、`EXECUTE [USING]`、`EXECUTE IMMEDIATE`、準備した文の cursor)、`WHENEVER`、`WHERE CURRENT OF`、`SET :a = 式`、VARCHAR の群・浮動小数点・国別の host variable、`:群.項目` を扱います。`DESCRIBE`、`PREPARE ... INTO`、`USING DESCRIPTOR` は SQLDA を読み書きします (暫定判断 P-202)。
+- `EXEC SQL INCLUDE 名前 END-EXEC` は前処理で `COPY 名前` と同じに取り込みます。`SQLCA` は置き場に無ければ公開の宣言 (136 byte) から作ります。`SQLDA` は公開文書の欄の説明から作った暫定の形 (SQLVAR 750 個、番地は 4 byte の POINTER) で置きます。(暫定判断 P-146)。
 - `cobol-db2` / `cobol-spring-boot-4-autoconfigure` により、`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `OPEN`, `FETCH`, `CLOSE`, `COMMIT`, `ROLLBACK` の静的 SQL を中立トランザクション境界へ写像し、`SQLCA` (`SQLCODE`, `SQLSTATE`) のステータスを更新します。
 
 ---

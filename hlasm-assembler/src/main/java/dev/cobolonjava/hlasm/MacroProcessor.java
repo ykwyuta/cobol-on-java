@@ -194,7 +194,7 @@ final class MacroProcessor {
         systemGlobals.put("&SYSTEM_ID", "JAVA");
         systemGlobals.put("&SYSJOB", "(NOJOB)");
         systemGlobals.put("&SYSSTEP", "(NOSTEP)");
-        systemGlobals.put("&SYSPARM", "");
+        systemGlobals.put("&SYSPARM", library.parameter());
         systemGlobals.put("&SYSM_HSEV", "000");
         systemGlobals.put("&SYSM_SEV", "000");
         systemGlobals.put("&SYSSTMT", "1");

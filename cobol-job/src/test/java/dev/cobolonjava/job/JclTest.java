@@ -336,13 +336,18 @@ class JclTest {
     }
 
     @Test
-    @DisplayName("装置と大きさの指定は未対応である (FR-131)")
-    void unitAndSpaceAreNotSupported() {
+    @DisplayName("装置の指定は受けて使わず、レコードの記述の指定は未対応である (FR-131)")
+    void unitIsAcceptedAndRecordFormatIsNot() {
         assertTrue(diagnostics(
                 "//PAYROLL  JOB  (ACCT)",
                 "//A        EXEC PGM=P",
-                "//OUT      DD   DSN=X,UNIT=SYSDA,SPACE=(TRK,(1,1))")
-                .contains("UNIT is not supported yet"));
+                "//OUT      DD   DSN=X,UNIT=SYSDA,RECFM=FB,SPACE=(TRK,(1,1))")
+                .contains("RECFM is not supported yet"));
+        assertEquals("X", ((DdTarget.DataSet) job(
+                "//PAYROLL  JOB  (ACCT)",
+                "//A        EXEC PGM=P",
+                "//OUT      DD   DSN=X,UNIT=SYSDA,SPACE=(TRK,(1,1))").steps().get(0).dd().get(0)
+                .target()).name());
     }
 
     @Test

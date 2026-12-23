@@ -29,18 +29,29 @@ public final class Db2TaskRuntime implements AutoCloseable {
         return options.profile();
     }
 
+    /** {@link SqlExecutorPort#query} を、いまの UOW の中で行う。 */
+    public SqlOutcome query(String sql, boolean describeOnly, SqlRowSink sink, CobolSession session) {
+        enter();
+        Objects.requireNonNull(sql, "sql");
+        Objects.requireNonNull(sink, "sink");
+        Objects.requireNonNull(session, "session");
+        return inUnit(unit -> sqlExecutor.query(sql, describeOnly, sink, session, unit));
+    }
+
     public SqlOutcome execute(SqlPlan plan, SqlBindings bindings, CobolSession session) {
         enter();
         Objects.requireNonNull(plan, "plan");
         Objects.requireNonNull(bindings, "bindings");
         Objects.requireNonNull(session, "session");
         validateCursorPolicy(plan);
+        return inUnit(unit -> sqlExecutor.execute(plan, bindings, session, unit));
+    }
+
+    private SqlOutcome inUnit(java.util.function.Function<UnitOfWork, SqlOutcome> action) {
         UnitOfWork unit = activeUnitOfWork();
         SqlOutcome outcome;
         try {
-            outcome = Objects.requireNonNull(
-                    sqlExecutor.execute(plan, bindings, session, unit),
-                    "SQL executor outcome");
+            outcome = Objects.requireNonNull(action.apply(unit), "SQL executor outcome");
         } catch (RuntimeException | Error failure) {
             if (unit.state() == UnitOfWorkState.ROLLED_BACK) {
                 current = null;

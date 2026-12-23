@@ -4,6 +4,7 @@ import dev.cobolonjava.cics.CicsFileDefinition.Organization;
 import dev.cobolonjava.cics.CicsFilePort.Addressing;
 import dev.cobolonjava.runtime.file.DataSetAttributes;
 import dev.cobolonjava.runtime.file.FileStatus;
+import dev.cobolonjava.runtime.file.AlternateIndexPath;
 import dev.cobolonjava.runtime.file.IndexedDataSet;
 import dev.cobolonjava.runtime.file.KeyRelation;
 import dev.cobolonjava.runtime.file.OpenMode;
@@ -62,9 +63,21 @@ final class CicsFileControl implements CicsFilePort {
 
     /**
      * データセットの record。id はデータセットの中の識別 (KSDS の鍵、RRDS と BDAM の相対レコード番号、
-     * ESDS の 8 byte の RBA)、address は命令の RIDFLD の形の識別である。
+     * ESDS の 8 byte の RBA、経路では代替鍵と主鍵をつないだもの)、address は命令の RIDFLD の形の識別である。
      */
-    private record Rec(byte[] id, byte[] data, byte[] address) {
+    private record Rec(byte[] id, byte[] data, byte[] address, boolean duplicate) {
+        private Rec(byte[] id, byte[] data, byte[] address) {
+            this(id, data, address, false);
+        }
+
+        /**
+         * DUPKEY (RESP2 140): 代替索引の経路で読み、同じ代替鍵の record がこのあとにまだある。
+         * 最後の 1 件では起きない (アプリケーション開発の手引き「Sequential reading (browsing)」)。
+         */
+        private Found found(int token) {
+            return duplicate ? new Found(CicsResponseCode.DUPKEY, 140, data, address, token)
+                    : new Found(CicsResponseCode.NORMAL, 0, data, address, token);
+        }
     }
 
     /** 位置づけの識別 (RIDFLD の形) と関係。 */
@@ -258,7 +271,7 @@ final class CicsFileControl implements CicsFilePort {
             boolean busy = owner != null && (update || (access.consistent() && !owner.equals(task)));
             if (!busy) {
                 if (!update) {
-                    return new Found(CicsResponseCode.NORMAL, 0, record.data(), record.address());
+                    return record.found(0);
                 }
                 int issued = 0;
                 if (token) {
@@ -266,7 +279,7 @@ final class CicsFileControl implements CicsFilePort {
                 } else {
                     hold(task, file, record.id());
                 }
-                return new Found(CicsResponseCode.NORMAL, 0, record.data(), record.address(), issued);
+                return record.found(issued);
             }
             if (access.noSuspend()) {
                 return found(RECORD_BUSY);
@@ -301,7 +314,8 @@ final class CicsFileControl implements CicsFilePort {
         }
         if (definition.organization() == Organization.KSDS) {
             requireKeyInRecord(definition, record, "REWRITE");
-            if (!Arrays.equals(keyOf(definition, record), held)) {
+            // 経路の識別は、代替鍵のあとに主鍵が続く
+            if (!Arrays.equals(keyOf(definition, record), Arrays.copyOf(held, definition.keyLength()))) {
                 // 文書は鍵を変えてはならないと書くが、変えたときの条件を示さない
                 throw state("REWRITE FILE(" + file + ") must not change the record key");
             }
@@ -331,6 +345,8 @@ final class CicsFileControl implements CicsFilePort {
                     // NOTFND (RESP2 80): 読んだあとで record が消えていた
                     yield NOT_FOUND;
                 }
+                // DUPREC (RESP2 150): 重複を許さない代替索引に、もうある値を書く
+                case FileStatus.DUPLICATE_KEY -> new Result(CicsResponseCode.DUPREC, 150);
                 // ESDS の record の長さは変えられない。文書に条件が無いので、他の区分に入らない VSAM の
                 // 誤りとして ILLOGIC (RESP2 110) にする (設計 85 §5.1、推定)
                 case FileStatus.REWRITE_LENGTH -> new Result(CicsResponseCode.ILLOGIC, 110);
@@ -565,11 +581,11 @@ final class CicsFileControl implements CicsFilePort {
                 await(deadline, "READNEXT UPDATE FILE(" + file + ")");
                 continue;
             }
-            browse.last = record.address();
+            browse.last = browse.addressing == Addressing.KEY ? record.id() : record.address();
             browse.previous = false;
             browse.echo = record.address().clone();
             int issued = update ? holdToken(task, file, record.id()) : 0;
-            return new Found(CicsResponseCode.NORMAL, 0, record.data(), record.address(), issued);
+            return record.found(issued);
         }
     }
 
@@ -637,11 +653,11 @@ final class CicsFileControl implements CicsFilePort {
                 await(deadline, "READPREV UPDATE FILE(" + file + ")");
                 continue;
             }
-            browse.last = record.address();
+            browse.last = browse.addressing == Addressing.KEY ? record.id() : record.address();
             browse.previous = true;
             browse.echo = record.address().clone();
             int issued = update ? holdToken(task, file, record.id()) : 0;
-            return new Found(CicsResponseCode.NORMAL, 0, record.data(), record.address(), issued);
+            return record.found(issued);
         }
     }
 
@@ -1137,7 +1153,7 @@ final class CicsFileControl implements CicsFilePort {
         }
         Store store = open(definition, false);
         try {
-            return ((KeyedStore) store).idsWithPrefix(search.address());
+            return store.idsWithPrefix(search.address());
         } finally {
             store.close();
         }
@@ -1145,7 +1161,11 @@ final class CicsFileControl implements CicsFilePort {
 
     private static Store open(CicsFileDefinition definition, boolean write) {
         return switch (definition.organization()) {
-            case KSDS -> new KeyedStore(definition, write);
+            case KSDS -> {
+                AlternateIndexPath path = AlternateIndexPath.of(definition.path());
+                yield path == null || path.alternate() == null ? new KeyedStore(definition, write)
+                        : new PathStore(definition, path, write);
+            }
             case RRDS, BDAM -> new RelativeStore(definition, write);
             case ESDS -> new EsdsStore(definition);
         };
@@ -1229,6 +1249,11 @@ final class CicsFileControl implements CicsFilePort {
 
         String remove(byte[] id);
 
+        /** 総称の鍵で始まる record の id をすべて。KSDS だけが持つ。 */
+        default List<byte[]> idsWithPrefix(byte[] prefix) {
+            throw new IllegalStateException("only a key-sequenced file has generic keys");
+        }
+
         void close();
     }
 
@@ -1275,8 +1300,8 @@ final class CicsFileControl implements CicsFilePort {
             return out;
         }
 
-        /** 総称の鍵で始まる record の id をすべて。 */
-        private List<byte[]> idsWithPrefix(byte[] prefix) {
+        @Override
+        public List<byte[]> idsWithPrefix(byte[] prefix) {
             List<byte[]> out = new ArrayList<>();
             String started = dataSet.start(0, prefix, KeyRelation.EQUAL);
             if (FileStatus.NO_RECORD.equals(started)) {
@@ -1294,12 +1319,12 @@ final class CicsFileControl implements CicsFilePort {
 
         @Override
         public String insert(byte[] id, byte[] record) {
-            return dataSet.writeKey(record);
+            return written(dataSet.writeKey(record));
         }
 
         @Override
         public String replace(byte[] id, byte[] record) {
-            return dataSet.rewriteKey(record);
+            return written(dataSet.rewriteKey(record));
         }
 
         @Override
@@ -1312,6 +1337,130 @@ final class CicsFileControl implements CicsFilePort {
             String closed = dataSet.close();
             if (!FileStatus.succeeded(closed)) {
                 throw state("FILE(" + definition.name() + ") cannot close the data set: " + closed);
+            }
+        }
+    }
+
+    /** 重複を許す代替索引に同じ値を足したこと (02) は、CICS の書き込みでは条件にならない。 */
+    private static String written(String status) {
+        return FileStatus.DUPLICATE_ALTERNATE.equals(status) ? FileStatus.OK : status;
+    }
+
+    /**
+     * 代替索引の経路 (暫定判断 P-203)。id は代替鍵のあとに主鍵をつないだものにして、同じ代替鍵の record を
+     * 区別する。同じ代替鍵の record は、READPREV でも書いた順に返す。書き込みは基本クラスターへ主鍵で行う。
+     */
+    private static final class PathStore implements Store {
+        private final CicsFileDefinition definition;
+        private final AlternateIndexPath path;
+        private final IndexedDataSet base;
+        private final List<Rec> records = new ArrayList<>();
+
+        private PathStore(CicsFileDefinition definition, AlternateIndexPath path, boolean write) {
+            this.definition = definition;
+            this.path = path;
+            if (definition.keyOffset() != path.alternate().offset()
+                    || definition.keyLength() != path.alternate().length()) {
+                throw state("FILE(" + definition.name() + ") key does not match the alternate index of the path");
+            }
+            List<byte[]> read = AlternateIndexPath.records(definition.path());
+            for (int i = 0; i < read.size(); i++) {
+                byte[] key = keyOf(definition, read.get(i));
+                boolean more = i + 1 < read.size() && Arrays.equals(key, keyOf(definition, read.get(i + 1)));
+                records.add(new Rec(idOf(read.get(i)), read.get(i), key, more));
+            }
+            base = write ? IndexedDataSet.at(path.base(), attributes(definition), path.primary(), List.of()) : null;
+            if (write) {
+                opened(base.open(OpenMode.IO, true), definition);
+            }
+        }
+
+        private byte[] idOf(byte[] record) {
+            byte[] key = keyOf(definition, record);
+            byte[] id = Arrays.copyOf(key, key.length + path.primary().length());
+            System.arraycopy(record, path.primary().offset(), id, key.length, path.primary().length());
+            return id;
+        }
+
+        @Override
+        public Rec seek(byte[] id, KeyRelation relation) {
+            int keyLength = definition.keyLength();
+            byte[] key = Arrays.copyOf(id, Math.min(id.length, keyLength));
+            int at = id.length > keyLength ? indexOf(id) : -1;
+            if (at >= 0) {
+                switch (relation) {
+                    case EQUAL, NOT_LESS, NOT_GREATER -> {
+                        return records.get(at);
+                    }
+                    default -> {
+                        if (records.get(at).duplicate()) {
+                            return records.get(at + 1);
+                        }
+                    }
+                }
+            }
+            // 同じ代替鍵の並びは、どちらの向きでも頭から読む
+            Rec found = null;
+            for (Rec record : records) {
+                if (relation.holds(Arrays.compareUnsigned(Arrays.copyOf(record.address(), key.length), key))
+                        && (found == null || !Arrays.equals(found.address(), record.address()))) {
+                    found = record;
+                    if (relation.searchesForward()) {
+                        break;
+                    }
+                }
+            }
+            return found;
+        }
+
+        private int indexOf(byte[] id) {
+            for (int i = 0; i < records.size(); i++) {
+                if (Arrays.equals(records.get(i).id(), id)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        @Override
+        public List<Rec> all() {
+            return records;
+        }
+
+        @Override
+        public List<byte[]> idsWithPrefix(byte[] prefix) {
+            return records.stream().map(Rec::id)
+                    .filter(id -> Arrays.equals(Arrays.copyOf(id, prefix.length), prefix)).toList();
+        }
+
+        @Override
+        public String insert(byte[] id, byte[] record) {
+            return written(base.writeKey(record));
+        }
+
+        @Override
+        public String replace(byte[] id, byte[] record) {
+            if (!Arrays.equals(idOf(record), id)) {
+                throw state("REWRITE FILE(" + definition.name() + ") must not change the base key");
+            }
+            return written(base.rewriteKey(record));
+        }
+
+        @Override
+        public String remove(byte[] id) {
+            // DELETE RIDFLD は代替鍵だけを持つ。同じ値の最初の record を消す
+            Rec record = seek(id, KeyRelation.EQUAL);
+            return record == null ? FileStatus.NO_RECORD
+                    : base.deleteKey(Arrays.copyOfRange(record.id(), definition.keyLength(), record.id().length));
+        }
+
+        @Override
+        public void close() {
+            if (base != null) {
+                String closed = base.close();
+                if (!FileStatus.succeeded(closed)) {
+                    throw state("FILE(" + definition.name() + ") cannot close the data set: " + closed);
+                }
             }
         }
     }

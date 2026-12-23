@@ -163,6 +163,21 @@ public enum Intrinsic {
         return this == TRIM || this == TRIM_LEADING || this == TRIM_TRAILING;
     }
 
+    /** 値が浮動小数点で返る関数か。{@code DISPLAY} の形がこれで決まる。 */
+    public boolean returnsFloating() {
+        return switch (this) {
+            case NUMVAL, NUMVAL_C, NUMVAL_F, SQRT, LOG, LOG10, EXP, EXP10, SIN, COS, TAN, ASIN, ACOS, ATAN,
+                    MEAN, MEDIAN, MIDRANGE, VARIANCE, STANDARD_DEVIATION, ANNUITY, PRESENT_VALUE, RANDOM,
+                    E, PI -> true;
+            default -> false;
+        };
+    }
+
+    /** 固定小数点の式に書いたとき、式の全体を浮動小数点で評価させる関数か。 */
+    public boolean isFloatingOperand() {
+        return returnsFloating() && this != E && this != PI;
+    }
+
     public boolean unicode() {
         return switch (this) {
             case ULENGTH, UPOS, UWIDTH, USUPPLEMENTARY, UVALID, USUBSTR -> true;

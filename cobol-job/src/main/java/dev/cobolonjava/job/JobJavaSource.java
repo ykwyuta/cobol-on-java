@@ -116,7 +116,7 @@ public final class JobJavaSource {
             case StepCondition.OnlyIfAbend ignored -> "new StepCondition.OnlyIfAbend()";
             case StepCondition.Abend abend -> "new StepCondition.Abend(%s, %s, %s)"
                     .formatted(literal(abend.step()), abend.equal(),
-                            abend.code() == null ? "null" : "AbendCode." + abend.code().name());
+                            abend.code() == null ? "null" : "AbendCode.of(" + literal(abend.code().text()) + ")");
         };
     }
 
