@@ -30,6 +30,8 @@ final class CicsExtendedParser {
         NUMBER,
         /** 2進の受取域。 */
         NUMBER_AREA,
+        /** 1文字の定数か、1 byteの域。 */
+        CHARACTER,
         /** 種類を問わないデータ域。 */
         AREA,
         /** 番地を受け取るPOINTER。 */
@@ -48,6 +50,18 @@ final class CicsExtendedParser {
                     "IMMEDIATE", Kind.FLAG)),
             Map.entry("HANDLE ABEND", Map.of("PROGRAM", Kind.TEXT)),
             Map.entry("SUSPEND", Map.of()),
+            // mapを使わない形 (暫定判断 P-207)。出力先が端末1台で、送った画面はすぐ見えるので、
+            // WAIT、INVITE、LAST、DEFRESP、TERMINALは何も変えない
+            Map.entry("SEND", Map.ofEntries(Map.entry("FROM", Kind.AREA), Map.entry("LENGTH", Kind.NUMBER),
+                    Map.entry("FLENGTH", Kind.NUMBER), Map.entry("CTLCHAR", Kind.CHARACTER),
+                    Map.entry("ERASE", Kind.FLAG), Map.entry("DEFAULT", Kind.FLAG), Map.entry("WAIT", Kind.FLAG),
+                    Map.entry("INVITE", Kind.FLAG), Map.entry("LAST", Kind.FLAG), Map.entry("DEFRESP", Kind.FLAG),
+                    Map.entry("TERMINAL", Kind.FLAG))),
+            Map.entry("RECEIVE", Map.ofEntries(Map.entry("INTO", Kind.AREA), Map.entry("SET", Kind.POINTER),
+                    Map.entry("LENGTH", Kind.NUMBER_AREA), Map.entry("FLENGTH", Kind.NUMBER_AREA),
+                    Map.entry("MAXLENGTH", Kind.NUMBER), Map.entry("MAXFLENGTH", Kind.NUMBER),
+                    Map.entry("NOTRUNCATE", Kind.FLAG), Map.entry("ASIS", Kind.FLAG),
+                    Map.entry("BUFFER", Kind.FLAG), Map.entry("TERMINAL", Kind.FLAG))),
             Map.entry("INQUIRE PROGRAM", Map.of("PROGRAM", Kind.TEXT)),
             // INTOとFROMだけの形はCicsBlockParserが読む
             Map.entry("GET CONTAINER", Map.of("CONTAINER", Kind.TEXT, "CHANNEL", Kind.TEXT, "SET", Kind.POINTER,
@@ -74,7 +88,8 @@ final class CicsExtendedParser {
 
     /** 命令ごとに、書かなければならないoption。 */
     private static final Map<String, Set<String>> REQUIRED = Map.ofEntries(
-            Map.entry("LINK", Set.of("PROGRAM")), Map.entry("XCTL", Set.of("PROGRAM")), Map.entry("HANDLE ABEND", Set.of("PROGRAM")),
+            Map.entry("LINK", Set.of("PROGRAM")), Map.entry("SEND", Set.of("FROM")),
+            Map.entry("XCTL", Set.of("PROGRAM")), Map.entry("HANDLE ABEND", Set.of("PROGRAM")),
             Map.entry("GET CONTAINER", Set.of("FLENGTH")), Map.entry("PUT CONTAINER", Set.of("FROM")),
             Map.entry("MOVE CONTAINER", Set.of("AS")), Map.entry("STARTBROWSE CONTAINER", Set.of("BROWSETOKEN")),
             Map.entry("GETNEXT CONTAINER", Set.of("BROWSETOKEN")), Map.entry("ENDBROWSE CONTAINER", Set.of("BROWSETOKEN")),
@@ -111,6 +126,10 @@ final class CicsExtendedParser {
                     ? verb : null;
             case "HANDLE" -> written.containsKey("ABEND") && written.containsKey("PROGRAM") ? "HANDLE ABEND" : null;
             case "SUSPEND" -> verb;
+            // MAP、TEXT、CONTROLはCicsBlockParserが読む。ほかの宛先とSTRFIELDはoptionの名前で断る
+            case "SEND" -> written.containsKey("MAP") || written.containsKey("TEXT")
+                    || written.containsKey("CONTROL") ? null : verb;
+            case "RECEIVE" -> written.containsKey("MAP") ? null : verb;
             case "INQUIRE" -> written.containsKey("PROGRAM") ? "INQUIRE PROGRAM" : null;
             case "DELETE", "MOVE", "STARTBROWSE", "GETNEXT", "ENDBROWSE", "DEFINE", "REWIND", "UPDATE", "QUERY",
                  "GET" -> written.containsKey("DCOUNTER") ? verb + " DCOUNTER"
@@ -152,13 +171,31 @@ final class CicsExtendedParser {
         if (written.containsKey("CHANNEL") && written.containsKey("COMMAREA")) {
             throw new IllegalArgumentException(command + " accepts either COMMAREA or CHANNEL");
         }
-        if (written.containsKey("LENGTH") && !written.containsKey("COMMAREA")) {
+        boolean terminal = command.equals("SEND") || command.equals("RECEIVE");
+        if (terminal) {
+            exclusive(command, written, "LENGTH", "FLENGTH");
+            exclusive(command, written, "MAXLENGTH", "MAXFLENGTH");
+            exclusive(command, written, "INTO", "SET");
+            if (written.containsKey("DEFAULT") && !written.containsKey("ERASE")) {
+                throw new IllegalArgumentException("DEFAULT requires ERASE");
+            }
+            if (written.containsKey("BUFFER") && !written.containsKey("INTO") && !written.containsKey("SET")) {
+                throw new IllegalArgumentException("RECEIVE BUFFER requires INTO or SET");
+            }
+        }
+        if (!terminal && written.containsKey("LENGTH") && !written.containsKey("COMMAREA")) {
             throw new IllegalArgumentException("LENGTH requires COMMAREA");
         }
         if (command.equals("RETURN") && !written.containsKey("TRANSID")) {
             throw new IllegalArgumentException("RETURN COMMAREA requires TRANSID");
         }
         return new Parsed(command, java.util.List.copyOf(options), response, response2, noHandle);
+    }
+
+    private static void exclusive(String command, Map<String, String[]> written, String one, String other) {
+        if (written.containsKey(one) && written.containsKey(other)) {
+            throw new IllegalArgumentException(command + " accepts either " + one + " or " + other);
+        }
     }
 
     private static boolean isData(String[] value) {
@@ -174,6 +211,7 @@ final class CicsExtendedParser {
         boolean data = value[2] != null;
         boolean valid = switch (kind) {
             case TEXT -> quoted && !value[0].isBlank() || data;
+            case CHARACTER -> quoted && value[0].length() == 1 || data;
             case NUMBER -> number || data;
             case TEXT_AREA, NUMBER_AREA, AREA, POINTER -> data;
             case FLAG -> !quoted && !number && !data;
@@ -182,6 +220,7 @@ final class CicsExtendedParser {
             throw new IllegalArgumentException(command + " " + name + (switch (kind) {
                 case TEXT -> " requires a name or a data name";
                 case NUMBER -> " requires a number or a data name";
+                case CHARACTER -> " requires one character or a data name";
                 case FLAG -> " does not take a value";
                 default -> " requires a data name";
             }));

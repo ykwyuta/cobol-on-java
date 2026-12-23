@@ -6349,3 +6349,25 @@ BASED は参照のたびに POINTER の値で決まる (LRM "BASED attribute")�
 **どこがずれうるか**: ホストでは、あるデータセットに違う `DCB` を書いても割当ては通り、その回だけ `DD` が勝つ。ここでは止まる。違う切れ目で読んだ結果を黙って出さないためだが、わざとそう書いたジョブは動かない。止まったときの番号 `IEF212I` もホストのものではない。`REPRO` の 2 進ゼロ、`SORTOUT` で切るときの警告の有無は、公開文書で確かめきれていない。印刷の制御文字 (`FBA` の `A`、`M`) は長さだけを読む。`RECFM=U` はライブラリだけ、`VBS` と `D` は断る。連結した `DD` に書いた記述も断る。改行で切るデータセットは照合しない。
 
 **解消条件**: 実機で、`LRECL` の違う `SHR` の読み、`REPRO` の詰め、`SORTOUT` の切り詰めを採る。
+
+## P-207 map を使わない SEND / RECEIVE は、3270 のデータストリームを 24x80 の画面として解釈する
+
+| 項目 | 内容 |
+| --- | --- |
+| 状態 | 暫定 (2026-12-23) |
+| 場所 | 設計 79 §8.6、81。`Terminal3270Stream`、`CicsTerminalCommands`、`CicsExtendedParser`、`BmsScreenViewFactory` |
+| 関連要件 | FR-160 |
+
+**暫定の扱い**: 書かない `CTLCHAR` は X'C3' (MDT を落とし、keyboard を戻す)。SBA、SF、SFE、MF、IC、PT、RA、EUA を受ける。`RECEIVE` は入力が長ければ切って LENGERR とし、`LENGTH` に元の長さを置く。`NOTRUNCATE` なら残りを次の `RECEIVE` が読む。`INTO` も `SET` も書かなければ EIBAID だけを見る形である。`HANDLE AID` は condition より先に効く。
+
+**どこがずれうるか**:
+
+- GE、`SA` の文字ごとの色、SFE の色と強調のほかの属性、`STRFIELD`、`ERASE ALTERNATE` は断る。端末が受けないストリームも、ATNI ではなく task の失敗になる
+- EOC は返さない。3270 の論理装置の頁には無く、LUTYPE2 の頁にはあるが、既定は無視である
+- 同じ task の中で画面を送ってから待つ `RECEIVE` と、2 度目の `RECEIVE` は失敗させる。会話型のプログラムは動かない
+- 前の task が画面を送らずに終わったときも、入力は transaction ID だけになる。transaction ID に続けて打った文字は届かない
+- 画面の先頭の属性の無い文字は、最後の field の続きとして見せるが、そこには打てない
+- 打った文字と文字の間の、書かれていない cell は、ブラウザが空白として送ることがある
+- DBCS を含む行またぎの field は描かない。DBCS の field の番地は実機と突き合わせていない
+
+**解消条件**: 実機で、`RECEIVE` が返すストリームを、field のある画面と無い画面、`FSET`、`SEND TEXT` のあとで採る。

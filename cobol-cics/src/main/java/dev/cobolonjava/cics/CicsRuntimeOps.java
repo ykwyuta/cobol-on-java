@@ -2229,6 +2229,18 @@ public final class CicsRuntimeOps {
         return containerOutcome(context, function, response, response2, suppressDefaultHandling, command);
     }
 
+    /** 端末の入力を読む命令を終える。HANDLE AID の key を、condition の処置より先に見る。 */
+    static int completeInput(ProgramContext context, int function, int response,
+            Optional<dev.cobolonjava.cics.bms.BmsAid> aid, boolean suppressDefaultHandling, String command) {
+        Optional<CicsExecution.ConditionHandler> key = aid.flatMap(
+                pressed -> aidHandler(execution(context), pressed, suppressDefaultHandling));
+        if (key.isPresent()) {
+            execution(context).eib(context.codePage()).completeCommand(function, response, 0);
+            return transferTo(context, key.orElseThrow());
+        }
+        return containerOutcome(context, function, response, 0, suppressDefaultHandling, command);
+    }
+
     private static int conditionTarget(
             ProgramContext context, CicsCommandOutcome outcome,
             boolean suppressDefaultHandling, String command) {

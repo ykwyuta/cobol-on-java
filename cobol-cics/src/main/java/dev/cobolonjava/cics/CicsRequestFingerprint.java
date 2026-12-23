@@ -47,7 +47,8 @@ public final class CicsRequestFingerprint {
             digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(input.cursorOffset()).array());
             digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(input.fields().size()).array());
             for (BmsTerminalInput.FieldInput field : input.fields()) {
-                text(digest, field.name() + "#" + field.occurrence());
+                text(digest, field.name() + "#" + field.occurrence()
+                        + (field.offset() < 0 ? "" : "+" + field.offset()));
                 text(digest, field.value());
             }
         } else {

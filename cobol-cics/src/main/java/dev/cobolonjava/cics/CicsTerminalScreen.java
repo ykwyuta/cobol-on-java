@@ -13,7 +13,10 @@ public sealed interface CicsTerminalScreen
 
     boolean alarm();
 
-    /** SEND MAP で作った画面。 */
+    /** 会話へ残し、次の task の入力と照合する形。 */
+    BmsScreenSnapshot conversational();
+
+    /** SEND MAP か、map を使わない SEND で作った画面。 */
     record MapScreen(BmsScreenSnapshot snapshot) implements CicsTerminalScreen {
 
         public MapScreen {
@@ -29,6 +32,11 @@ public sealed interface CicsTerminalScreen
         public boolean alarm() {
             return snapshot.alarm();
         }
+
+        @Override
+        public BmsScreenSnapshot conversational() {
+            return snapshot;
+        }
     }
 
     /**
@@ -41,6 +49,11 @@ public sealed interface CicsTerminalScreen
 
         public TextScreen {
             Objects.requireNonNull(text, "text");
+        }
+
+        @Override
+        public BmsScreenSnapshot conversational() {
+            return dev.cobolonjava.cics.bms.Terminal3270Stream.ofText(text, keyboardRestored, alarm);
         }
     }
 }

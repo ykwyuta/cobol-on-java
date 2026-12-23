@@ -14,14 +14,27 @@ import java.util.Objects;
  */
 public record BmsTerminalInput(BmsAid aid, int cursorOffset, List<BmsTerminalInput.FieldInput> fields) {
 
-    /** 変更された field 1 回分。 */
-    public record FieldInput(String name, int occurrence, String value) {
+    /**
+     * 変更された field 1 回分。
+     *
+     * @param offset 画面の行をまたぐ field を行ごとに送るとき、field の先頭からの cell の数。
+     *               field の全部なら -1
+     */
+    public record FieldInput(String name, int occurrence, String value, int offset) {
+
+        /** field の全部を送る形。 */
+        public FieldInput(String name, int occurrence, String value) {
+            this(name, occurrence, value, -1);
+        }
 
         public FieldInput {
             Objects.requireNonNull(name, "name");
             Objects.requireNonNull(value, "value");
             if (occurrence < 1) {
                 throw new IllegalArgumentException("occurrence is 1-based");
+            }
+            if (offset < -1) {
+                throw new IllegalArgumentException("field offset must be -1 or greater");
             }
         }
     }
@@ -41,7 +54,7 @@ public record BmsTerminalInput(BmsAid aid, int cursorOffset, List<BmsTerminalInp
         List<FieldInput> translated = fields.stream().map(field -> {
             StringBuilder out = new StringBuilder(field.value().length());
             field.value().chars().forEach(c -> out.append(c >= 'a' && c <= 'z' ? (char) (c - 'a' + 'A') : (char) c));
-            return new FieldInput(field.name(), field.occurrence(), out.toString());
+            return new FieldInput(field.name(), field.occurrence(), out.toString(), field.offset());
         }).toList();
         return new BmsTerminalInput(aid, cursorOffset, translated);
     }

@@ -37,11 +37,17 @@ public final class BmsScreenViewFactory {
                 row++;
                 column = 1;
             }
-            if (row > snapshot.rows() || column + field.length() - 1 > snapshot.columns()) {
-                // 画面端をまたぐ field は 1 つの論理 field を複数の visual segment に分ける設計 (§4.5.2) だが、
-                // まだ持たない。位置をずらして描くと別の桁の field に見えるので断る
+            if (row > snapshot.rows()) {
+                // 画面の最後の桁に属性がある。データは画面の先頭から始まる
+                row = 1;
+            }
+            // まだ書かれていない cell は X'00' で持つ。見た目は空白である
+            String data = field.data().replace('\0', ' ');
+            boolean wraps = column + field.length() - 1 > snapshot.columns();
+            if (wraps && data.length() != field.length()) {
+                // どの文字がどの桁に来るかは code page を知らないと決まらない。ずらして描くと別の field に見える
                 throw new IllegalArgumentException("field " + field.name().orElse("(literal)")
-                        + " wraps past the screen edge at row " + row + ", column " + column);
+                        + " holds double-byte data and wraps past the screen edge at row " + row + ", column " + column);
             }
             boolean input = field.attributes().contains(BasicAttribute.UNPROT) && field.name().isPresent();
             boolean dark = field.attributes().contains(BasicAttribute.DRK);
@@ -50,8 +56,6 @@ public final class BmsScreenViewFactory {
             String parameterName = input
                     ? "bms." + field.name().orElseThrow().toUpperCase(Locale.ROOT) + "." + field.occurrence()
                     : null;
-            int labelRow = row;
-            int labelColumn = column;
             // DRK の値は出さない。ただし出力 field を空にすると幅が 0 になり、同じ行のあとの field が
             // 左へずれる (spike で BNK1CAM の DUMMY が 0 桁になった)。出力は長さぶんの空白で cell を保つ。
             // 入力 field の幅は bms-len-N が決めるので、値は空でよい
@@ -61,12 +65,22 @@ public final class BmsScreenViewFactory {
             // 打てない (3270 は上書きなので空白の上に打てるが、HTML の入力欄は挿入である)。
             // ブラウザで測って分かった。server は受けた値を field の桁まで詰め直すので、
             // 送る側が末尾の空白を落としても記号マップは変わらない (BmsInputDecoder)
-            String text = dark ? (input ? "" : " ".repeat(field.length()))
-                    : input ? field.data().stripTrailing() : field.data();
-            segments.add(new BmsScreenView.Segment(parameterName, row, column, field.length(), input, numeric,
-                    dark, field.modified(), text, cssClass(field, input),
-                    field.name().map(name -> name + (field.occurrence() > 1 ? " " + field.occurrence() : ""))
-                            .orElse("row " + labelRow + " column " + labelColumn)));
+            // 画面端をまたぐ field は、行ごとの visual segment に分ける (§4.5.2)
+            for (int offset = 0; offset < field.length();) {
+                int length = Math.min(field.length() - offset, snapshot.columns() - column + 1);
+                String part = wraps ? data.substring(offset, offset + length) : data;
+                String text = dark ? (input ? "" : " ".repeat(length)) : input ? part.stripTrailing() : part;
+                String place = "row " + row + " column " + column;
+                segments.add(new BmsScreenView.Segment(
+                        input && wraps ? parameterName + "." + offset : parameterName, row, column, length, input,
+                        numeric, dark, field.modified(), text, cssClass(field, input, length),
+                        // ストリームが作った field の名前は番地なので、利用者には場所で示す
+                        field.name().filter(name -> !name.startsWith("@")).map(name -> name
+                                + (field.occurrence() > 1 ? " " + field.occurrence() : "")).orElse(place)));
+                offset += length;
+                row = row == snapshot.rows() ? 1 : row + 1;
+                column = 1;
+            }
         }
         int cursorRow = 0;
         int cursorColumn = 0;
@@ -109,7 +123,7 @@ public final class BmsScreenViewFactory {
         return lines;
     }
 
-    private static String cssClass(BmsScreenSnapshot.FieldState field, boolean input) {
+    private static String cssClass(BmsScreenSnapshot.FieldState field, boolean input, int length) {
         StringJoiner out = new StringJoiner(" ");
         out.add("bms-field");
         if (field.attributes().contains(BasicAttribute.ASKIP)) {
@@ -131,7 +145,7 @@ public final class BmsScreenViewFactory {
         field.highlight().ifPresent(highlight -> out.add("bms-hl-" + highlight.name().toLowerCase(Locale.ROOT)));
         if (input) {
             // 入力要素の幅は文字では決まらないので、桁数の class で等幅の cell に揃える
-            out.add("bms-len-" + field.length());
+            out.add("bms-len-" + length);
         }
         return out.toString();
     }

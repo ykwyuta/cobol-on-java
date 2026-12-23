@@ -2674,8 +2674,21 @@ public final class ProcedureBuilder {
         List<Statement.CicsExtendedOption> options = new ArrayList<>();
         List<DataReference> receivers = new ArrayList<>();
         boolean wide = parsed.command().endsWith("DCOUNTER");
+        boolean terminal = parsed.command().equals("SEND") || parsed.command().equals("RECEIVE");
         for (CicsExtendedParser.Option option : parsed.options()) {
             DataReference data = null;
+            if (option.kind() == CicsExtendedParser.Kind.NUMBER && option.data() != null
+                    && option.data().matches("LENGTH\\s+(?:OF|IN)\\s.*")) {
+                DataReference measured = resolver.resolveName(
+                        option.data().replaceFirst("LENGTH\\s+(?:OF|IN)\\s+", ""), origin);
+                if (measured == null) {
+                    return null;
+                }
+                options.add(new Statement.CicsExtendedOption(option.name(),
+                        String.valueOf(measured.constantLength().orElseThrow(() -> new IllegalArgumentException(
+                                "LENGTH OF must have a compile-time length"))), null));
+                continue;
+            }
             if (option.data() != null) {
                 data = resolver.resolveName(option.data(), origin);
                 if (data == null) {
@@ -2696,6 +2709,12 @@ public final class ProcedureBuilder {
                         }
                     }
                     case NUMBER, NUMBER_AREA -> {
+                        if (terminal && !option.name().endsWith("FLENGTH")) {
+                            if (!binary || length != 2) {
+                                throw new IllegalArgumentException(label + " must be a halfword binary data area");
+                            }
+                            break;
+                        }
                         boolean valid = option.name().equals("LENGTH") ? length <= 4
                                 : length == (wide ? 8 : 4);
                         if (!binary || !valid) {
@@ -2705,13 +2724,19 @@ public final class ProcedureBuilder {
                         }
                     }
                     case POINTER -> requirePointer(data, label);
+                    case CHARACTER -> {
+                        if (length != 1) {
+                            throw new IllegalArgumentException(label + " must be a 1-byte data area");
+                        }
+                    }
                     default -> {
                     }
                 }
                 if (option.kind() == CicsExtendedParser.Kind.TEXT_AREA
                         || option.kind() == CicsExtendedParser.Kind.POINTER
                         || option.kind() == CicsExtendedParser.Kind.NUMBER_AREA
-                        || option.kind() == CicsExtendedParser.Kind.AREA && parsed.command().equals("LINK")) {
+                        || option.kind() == CicsExtendedParser.Kind.AREA
+                                && (parsed.command().equals("LINK") || parsed.command().equals("RECEIVE"))) {
                     receivers.add(data);
                 }
             }

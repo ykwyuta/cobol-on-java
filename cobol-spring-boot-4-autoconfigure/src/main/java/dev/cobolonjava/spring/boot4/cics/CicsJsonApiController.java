@@ -277,7 +277,7 @@ public class CicsJsonApiController {
                     field.color().map(Enum::name).orElse(null),
                     field.highlight().map(Enum::name).orElse(null),
                     // DRK の値は client へ返さない
-                    dark ? null : field.data(), field.modified()));
+                    dark ? null : field.data().replace('\0', ' '), field.modified()));
         }
         return new CicsApiReply.Screen("map", snapshot.mapset(), snapshot.map(), snapshot.rows(),
                 snapshot.columns(), snapshot.cursorOffset(), snapshot.alarm(), snapshot.keyboardRestored(),

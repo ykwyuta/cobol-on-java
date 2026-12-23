@@ -73,14 +73,30 @@ public final class BmsInputDecoder {
         }
         List<FieldState> fields = new ArrayList<>(screen.fields());
         Map<String, String> entered = new HashMap<>();
+        Set<String> sent = new java.util.HashSet<>();
         for (BmsTerminalInput.FieldInput field : input.fields()) {
             String key = key(field.name(), field.occurrence());
-            if (entered.containsKey(key)) {
+            if (!sent.add(key + (field.offset() < 0 ? "" : "+" + field.offset()))
+                    || entered.containsKey(key) && (field.offset() < 0 || sent.contains(key))) {
                 throw new IllegalArgumentException("field is sent twice: " + key);
             }
             int index = indexOf(fields, field.name(), field.occurrence());
             FieldState state = fields.get(index);
-            validate(state, definitionOf(map, field.name()), field.value(), key, codePage);
+            int length = segmentLength(screen, state, field);
+            validate(state, definitionOf(map, field.name()), field.value(), key, length, codePage);
+            if (field.offset() >= 0) {
+                // 行ごとに届いた一部を、画面にある値へ入れる
+                String part = BmsFieldText.fill(field.value(), length, ' ', codePage);
+                if (state.data().length() != state.length() || part.length() != length) {
+                    throw new IllegalArgumentException("field " + key
+                            + " holds double-byte data and cannot be sent one row at a time");
+                }
+                String merged = state.data().substring(0, field.offset()) + part
+                        + state.data().substring(field.offset() + length);
+                entered.put(key, merged.stripTrailing());
+                fields.set(index, state.withData(merged).withModified(true));
+                continue;
+            }
             entered.put(key, field.value());
             fields.set(index, state
                     .withData(BmsFieldText.fill(field.value(), state.length(), ' ', codePage))
@@ -125,8 +141,21 @@ public final class BmsInputDecoder {
                 screen.columns(), fields, cursor, false, false));
     }
 
-    private static void validate(FieldState state, Optional<BmsModel.Field> definition, String value,
-                                 String key, CodePage codePage) {
+    /** 届いた値が入る cell の数。行ごとに送られたなら、その行の終わりまでである。 */
+    static int segmentLength(BmsScreenSnapshot screen, FieldState state, BmsTerminalInput.FieldInput input) {
+        if (input.offset() < 0) {
+            return state.length();
+        }
+        int column = (state.position().column() + input.offset()) % screen.columns();
+        if (input.offset() >= state.length() || input.offset() > 0 && column != 0) {
+            throw new IllegalArgumentException("field " + key(input.name(), input.occurrence())
+                    + " has no row segment at " + input.offset());
+        }
+        return Math.min(state.length() - input.offset(), screen.columns() - column);
+    }
+
+    static void validate(FieldState state, Optional<BmsModel.Field> definition, String value,
+                         String key, int length, CodePage codePage) {
         if (state.attributes().contains(BasicAttribute.PROT)
                 || state.attributes().contains(BasicAttribute.ASKIP)) {
             throw new IllegalArgumentException("field " + key + " is protected");
@@ -138,9 +167,9 @@ public final class BmsInputDecoder {
         // (UnrepresentableCharacterException)。長さは画面位置で数える: DBCS の 1 文字は 2 桁、
         // 混在 field のシフト符号は 1 桁を占める
         int cells = BmsFieldText.cells(value, codePage);
-        if (cells > state.length()) {
+        if (cells > length) {
             throw new IllegalArgumentException("field " + key + " needs " + cells
-                    + " screen positions but the field is " + state.length());
+                    + " screen positions but the field is " + length);
         }
         if (definition.flatMap(BmsModel.Field::sosi).filter(sosi -> sosi == BmsModel.Sosi.NO).isPresent()
                 && cells != value.codePointCount(0, value.length())) {

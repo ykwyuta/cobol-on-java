@@ -269,6 +269,19 @@ IBM-930 で測った値:
 - `SEND TEXT FROM(x) LENGTH(n)`: map を使わない文字画面。`ERASE`、`FREEKB` を受ける。
   改行と頁の分割規則は後続増分とし、初期は 1 画面に収まる長さに限る。
 
+### 8.6 map を使わない SEND / RECEIVE (暫定判断 P-207)
+
+- プログラムが 3270 のデータストリームを自分で組み立てる形である。`Terminal3270Stream` が 24x80 の cell の並びとして解釈し、
+  結果を §8.1 と同じ `BmsScreenSnapshot` にする。会話へ残す形と描画の形は増えない
+- ストリームが作った field の名前は `@` と属性の cell の番地 4 桁である (`@0006`)。属性の無い画面は、全体が 1 つの入力域
+  `@@` になる。書かれていない cell は X'00' で持ち、空白と区別する。端末は X'00' を送らないからである
+- `ERASE` の無い `SEND` は、いまの画面に重ねる。map の名前付き field がすべて元の形で残れば map の名前も残り、
+  次の `RECEIVE MAP` が読める
+- `RECEIVE` は、変更された field ごとに X'11'、データの先頭の番地、データを並べて返す。属性の無い画面では文字だけを返す。
+  CLEAR と PA は長さ 0 である。前の画面の無い task では、打たれた transaction ID を返す
+- 行をまたぐ field は、画面では行ごとの入力欄に分け、`bms.NAME.occurrence.offset` で送る。`RECEIVE MAP` もこれを読む
+- 同じ task の中で利用者の入力を待つ形は、`RECEIVE MAP` と同じく失敗させる
+
 ## 9. チャネルとコンテナ
 
 `PUT` / `GET CONTAINER` は既存の `CicsPayload` の container をチャネル単位へ広げる。

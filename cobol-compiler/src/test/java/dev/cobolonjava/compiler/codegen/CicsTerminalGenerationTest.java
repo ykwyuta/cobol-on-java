@@ -359,4 +359,96 @@ class CicsTerminalGenerationTest {
                     rejected[0] + " " + result.diagnostics());
         }
     }
+
+    /** SEND FROM の見出しと入力域。SBA(0) SF(保護) NAME: SF(非保護) IC、SBA(20) SF(保護)。 */
+    private static final String[] STREAM = {
+        "IF LK-AREA = 'SEND'",
+        "    MOVE X'1140401DE8D5C1D4C57A1D4013' TO WS-TEXT",
+        "    EXEC CICS SEND FROM(WS-TEXT) LENGTH(13) ERASE",
+        "         CTLCHAR('C') RESP(WS-RESP) END-EXEC",
+        "    EXEC CICS RETURN TRANSID('NXT1') COMMAREA(LK-AREA)",
+        "    END-EXEC",
+        "END-IF",
+    };
+
+    private static String[] stream(String... receive) {
+        return java.util.stream.Stream.concat(java.util.Arrays.stream(STREAM), java.util.Arrays.stream(receive))
+                .toArray(String[]::new);
+    }
+
+    private static CicsTaskContext entered(BmsTerminalInput input, BmsScreenSnapshot screen) {
+        return new CicsTaskContext(new CicsTaskId("task_terminal_stream"), TransId.of("TX01"), "terminal-test",
+                Instant.parse("2026-09-10T03:00:04Z")).withTerminal(Optional.of(input), Optional.of(screen));
+    }
+
+    @Test
+    @DisplayName("mapを使わないSENDは3270のストリームからfieldを作り、RECEIVEは変更されたfieldを番地つきで返す")
+    void sendsAndReceivesWithoutMaps() throws IOException {
+        CobolCompiler.Result compiled = compiler().compile("SCREEN1.cbl", program(stream(
+                "MOVE 13 TO WS-POS",
+                "EXEC CICS RECEIVE INTO(WS-TEXT) LENGTH(WS-POS)",
+                "     RESP(WS-RESP) END-EXEC",
+                "MOVE 'FAIL' TO LK-AREA",
+                "IF WS-RESP = 0 AND WS-POS = 6 AND WS-TEXT(1:1) = X'11'",
+                "   AND WS-TEXT(4:3) = 'BOB' MOVE 'GOT ' TO LK-AREA.",
+                "IF WS-RESP = 0 AND WS-POS = 0 MOVE 'NONE' TO LK-AREA.",
+                "EXEC CICS RETURN TRANSID('NXT1') COMMAREA(LK-AREA)",
+                "END-EXEC.")));
+        BmsScreenSnapshot sent = ((CicsTerminalScreen.MapScreen) run(compiled, "SEND").screen().orElseThrow())
+                .snapshot();
+
+        assertEquals("NAME:", sent.field("@0000", 1).orElseThrow().data());
+        assertEquals(7, sent.cursorOffset());
+        assertTrue(sent.keyboardRestored());
+
+        TaskCompletion typed = run(compiled, "RECV", entered(new BmsTerminalInput(BmsAid.ENTER, 10,
+                List.of(new BmsTerminalInput.FieldInput("@0006", 1, "BOB", 0))), sent));
+        TaskCompletion cleared = run(compiled, "RECV", entered(
+                new BmsTerminalInput(BmsAid.CLEAR, -1, List.of()), sent));
+
+        assertEquals("GOT ", CodePages.DEFAULT.decode(typed.payload().commarea()));
+        assertEquals("NONE", CodePages.DEFAULT.decode(cleared.payload().commarea()));
+    }
+
+    @Test
+    @DisplayName("長い入力はLENGERRで切り、NOTRUNCATEなら残りを次のRECEIVEが読む。最初の入力はtransaction IDである")
+    void receivesInPieces() throws IOException {
+        CobolCompiler compiler = compiler();
+        String finish = "EXEC CICS RETURN TRANSID('NXT1') COMMAREA(LK-AREA)\n                END-EXEC.";
+        CobolCompiler.Result cut = compiler.compile("SCREEN1.cbl", program(
+                "MOVE 2 TO WS-POS",
+                "EXEC CICS RECEIVE INTO(LK-AREA) LENGTH(WS-POS)",
+                "     RESP(WS-RESP) END-EXEC",
+                "IF WS-RESP = DFHRESP(LENGERR) AND WS-POS = 4",
+                "    MOVE '!!' TO LK-AREA(3:2).", finish));
+        CobolCompiler.Result kept = compiler.compile("SCREEN1.cbl", program(
+                "EXEC CICS RECEIVE INTO(LK-AREA) LENGTH(WS-POS)",
+                "     MAXLENGTH(1) NOTRUNCATE END-EXEC",
+                "EXEC CICS RECEIVE INTO(WS-TEXT) LENGTH(WS-POS)",
+                "     MAXLENGTH(LENGTH OF WS-TEXT) END-EXEC",
+                "IF WS-POS = 3 MOVE WS-TEXT(1:3) TO LK-AREA(1:3).", finish));
+
+        assertEquals("TX!!", CodePages.DEFAULT.decode(run(cut, "    ").payload().commarea()));
+        assertEquals("X01 ", CodePages.DEFAULT.decode(run(kept, "    ").payload().commarea()));
+    }
+
+    @Test
+    @DisplayName("mapを使わないSEND / RECEIVEは、持たないoptionと書き方の誤りを翻訳時に断る")
+    void rejectsUnsupportedStreamForms() throws IOException {
+        CobolCompiler compiler = compiler();
+        for (String[] rejected : List.of(
+                new String[] {"EXEC CICS SEND FROM(WS-TEXT) STRFIELD END-EXEC", "unsupported SEND option: STRFIELD"},
+                new String[] {"EXEC CICS SEND ERASE END-EXEC", "SEND requires FROM"},
+                new String[] {"EXEC CICS SEND FROM(WS-TEXT) DEFAULT END-EXEC", "DEFAULT requires ERASE"},
+                new String[] {"EXEC CICS SEND FROM(WS-TEXT) LENGTH(WS-RESP) END-EXEC", "halfword"},
+                new String[] {"EXEC CICS SEND FROM(WS-TEXT) CTLCHAR(WS-SET) END-EXEC", "1-byte"},
+                new String[] {"EXEC CICS RECEIVE BUFFER END-EXEC", "BUFFER requires INTO or SET"},
+                new String[] {"EXEC CICS RECEIVE PARTN(WS-SET) END-EXEC", "unsupported RECEIVE option: PARTN"})) {
+            CobolCompiler.Result result = compiler.compile("SCREEN1.cbl", program(rejected[0], "GOBACK."));
+            assertFalse(result.succeeded(), rejected[0]);
+            assertTrue(result.diagnostics().stream()
+                    .anyMatch(diagnostic -> diagnostic.message().contains(rejected[1])),
+                    rejected[0] + " " + result.diagnostics());
+        }
+    }
 }
