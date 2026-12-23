@@ -125,7 +125,7 @@ class CicsEibTest {
                 .build());
         Storage commarea = Storage.copyOf(CodePages.IBM_1047.encode("DATA"));
 
-        assertThrows(CicsTaskStateException.class,
+        assertThrows(CicsAbend.class,
                 () -> CicsRuntimeOps.link(context, "CHILD", commarea.whole()));
 
         CicsEib eib = execution.eib(context.codePage());

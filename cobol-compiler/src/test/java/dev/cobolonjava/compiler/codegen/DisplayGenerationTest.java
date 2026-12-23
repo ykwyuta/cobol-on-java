@@ -32,6 +32,10 @@ class DisplayGenerationTest {
     }
 
     private static CobolCompiler.Result compile(List<String> storage, String... procedure) {
+        return CobolCompiler.standard().compile(FILE, sourceOf(storage, procedure));
+    }
+
+    private static String sourceOf(List<String> storage, String... procedure) {
         StringBuilder sb = new StringBuilder();
         for (String line : List.of(
                 "IDENTIFICATION DIVISION.",
@@ -47,12 +51,15 @@ class DisplayGenerationTest {
         for (String line : procedure) {
             sb.append("       ").append(line).append('\n');
         }
-        return CobolCompiler.standard().compile(FILE, sb.toString());
+        return sb.toString();
     }
 
     /** 翻訳して実行し、{@code DISPLAY} が出した文字を返す。改行は {@code |} に置き換える。 */
     private static String output(List<String> storage, String... procedure) {
-        CobolCompiler.Result result = compile(storage, procedure);
+        return run(compile(storage, procedure));
+    }
+
+    private static String run(CobolCompiler.Result result) {
         assertTrue(result.succeeded(), () -> "unexpected diagnostics: " + result.diagnostics());
         ByteArrayOutputStream sink = new ByteArrayOutputStream();
         try {
@@ -161,5 +168,56 @@ class DisplayGenerationTest {
         assertFalse(result.succeeded());
         assertTrue(result.diagnostics().get(0).message().contains("undefined mnemonic name"),
                 result.diagnostics().toString());
+    }
+
+    @Test
+    @DisplayName("環境名の CONSOLE と SYSOUT は、SPECIAL-NAMES に書かずに使える (FR-135)")
+    void environmentNamesNeedNoDeclaration() {
+        assertEquals("A|B|", output(List.of("01 WS-A PIC X."),
+                "DISPLAY 'A' UPON CONSOLE", "DISPLAY 'B' UPON SYSOUT."));
+    }
+
+    private static final List<String> SIGNED = List.of(
+            "01 Z PIC S9(3) VALUE 34.", "01 P PIC S9(3) COMP-3 VALUE 34.",
+            "01 N PIC S9(3) COMP VALUE -34.", "01 W PIC S9(4) COMP-5 VALUE 12.",
+            "01 L PIC S9(3) SIGN LEADING VALUE -34.");
+
+    @Test
+    @DisplayName("2 進と詰め 10 進は負のときだけ重ね符号で出し、COMP-5 は幅の桁数で出す")
+    void computationalItemsShowOnlyNegativeSigns() {
+        assertEquals("03D|034|03M|00012|}34|", output(SIGNED,
+                "DISPLAY Z DISPLAY P DISPLAY N DISPLAY W DISPLAY L."));
+    }
+
+    @Test
+    @DisplayName("DISPSIGN(SEP) は符号つきの項目の前に + か - を置く")
+    void dispsignSeparatesTheSign() {
+        String source = "       CBL DISPSIGN(SEP)\n" + sourceOf(SIGNED,
+                "DISPLAY Z DISPLAY P DISPLAY N DISPLAY L.");
+        assertEquals("+034|+034|-034|-034|", run(CobolCompiler.standard().compile(FILE, source)));
+    }
+
+    @Test
+    @DisplayName("LENGTH OF と FUNCTION LENGTH は 9 桁、浮動小数点は小数点から始まる指数の形で出す")
+    void lengthsAndFloatingPointItems() {
+        assertEquals("000000005|000000005| .15000000E 03|-.32500000000000000E 01|", output(
+                List.of("01 T PIC X(5).", "01 A COMP-1 VALUE 1.5E2.", "01 B COMP-2 VALUE -3.25."),
+                "DISPLAY LENGTH OF T DISPLAY FUNCTION LENGTH(T)",
+                "DISPLAY A DISPLAY B."));
+    }
+
+    @Test
+    @DisplayName("数字でない詰め 10 進は、転記と DISPLAY ではニブルのまま続く")
+    void packedDataThatIsNotANumberMovesAsItIs() {
+        assertEquals("40404|40404|", output(List.of("01 X PIC X(3) VALUE SPACES.",
+                "01 P REDEFINES X PIC S9(5) COMP-3.", "01 C PIC X(5)."),
+                "MOVE P TO C DISPLAY C DISPLAY P."));
+    }
+
+    @Test
+    @DisplayName("浮動小数点の値は、固定小数点の受取側へ最下位の桁で丸めて入る")
+    void floatingResultsRound() {
+        assertEquals("123 0176|", output(List.of("01 A COMP-1 VALUE 1.23.", "01 F PIC 9V99.",
+                "01 G PIC 9V9(3)."), "MOVE A TO F COMPUTE G = A / 7", "DISPLAY F ' ' G."));
     }
 }

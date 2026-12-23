@@ -19,6 +19,11 @@ public interface SourceLibrary {
         return member;
     }
 
+    /** {@code SYSPARM} の値。変数記号 {@code &SYSPARM} に入る。 */
+    default String parameter() {
+        return "";
+    }
+
     static SourceLibrary empty() {
         return member -> null;
     }

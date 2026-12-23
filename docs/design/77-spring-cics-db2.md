@@ -42,8 +42,9 @@ commit失敗は`NOT_COMMITTED`と`UNKNOWN`を区別し、`UNKNOWN`では危険�
 program再実行を行わない。開始前、program失敗、commit失敗、close失敗の各cleanup traceをfakeで固定した。
 
 `CobolCicsTaskProgram`はtaskごとに一つの`CobolSession`と型付き`RuntimeServices`を生成し、初期programを
-起動して`XCTL`をloopで反復する。`LINK`は同じsessionの通常呼出し、`XCTL` / `RETURN`はsessionを
-失敗状態にしない内部control transferとして外側のtask結果へ戻す。公開実行境界でも入力上限とtask / 定義の
+起動して`XCTL`をloopで反復する。`LINK`は同じsessionの呼出しで、LINK先の`RETURN`と`XCTL`はそのLINKのlevelで
+終わり、呼んだprogramへ戻る (P-201)。いちばん上のlevelの`XCTL` / `RETURN`だけを、sessionを失敗状態にしない
+内部control transferとして外側のtask結果へ戻す。公開実行境界でも入力上限とtask / 定義の
 TRANSID一致を再検査する。
 
 コンパイラはisland token化した`EXEC CICS`の初期subsetを中立runtime操作へ変換する。対象は静的な
@@ -133,9 +134,8 @@ COPYとして取り込み、SQLCAは公開の宣言から作る。`SqlBlockParse
 DELETE / DECLARE CURSOR / OPEN / FETCH / CLOSE / COMMIT / ROLLBACKを文の種類とhost variableに分け、
 `?`に置き換えたSQLを`SqlPlan`として`Db2RuntimeOps`へ渡す。host variableの形（固定長文字、COMP-3、
 ゾーン10進、2進）は翻訳時に決め、実行結果はSQLCAのSQLCODE / SQLSTATE / SQLERRD(3)へ書く。
-`DECLARE TABLE`は実行時の効果を持たない宣言として受ける。動的SQL、WHENEVER、positioned UPDATE、
-VARCHAR group、日付・時刻・LOB、Db2固有diagnostic mapper、scroll / sensitive / update / LOB cursorは
-未実装である。
+`DECLARE TABLE`は実行時の効果を持たない宣言として受ける。日付・時刻・LOBのhost variable、
+Db2固有diagnostic mapper、scroll / sensitive / LOB cursorは未実装である。
 `cobol-db2-jdbc`にはSpringへ依存しない専用provider / lease契約とdriver-managed UOW adapterを追加した。
 同じ物理connectionを複数commit間で保持し、`autoCommit=false`、read-only、
 `HOLD_CURSORS_OVER_COMMIT`を検証する。commitでは非hold資源だけ、rollback / task closeでは全資源を閉じ、
@@ -149,6 +149,9 @@ task timeoutをstatement timeoutへ写像する。SQLSTATE class `08`とJDBC res
 INSERT / SELECTと`OPEN WITH HOLD` / commit後FETCH / CLOSEを確認した。
 databaseがUOWを暗黙rollbackしたかの判定、接続断・プロセス停止、`-911` / `-913`、SQLWARN各fieldは
 未保証である。この限定試験だけでDb2適合性全体を保証しない。
+
+2026-12-23に、動的SQL、WHENEVER、positioned UPDATE、修飾名、VARCHARなどのhost variableを受けるようにした。
+規則と残りは暫定判断P-202に書いた。
 
 ## 2. 設計原則
 

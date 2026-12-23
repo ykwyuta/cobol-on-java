@@ -3,6 +3,7 @@ package dev.cobolonjava.job.utility;
 import dev.cobolonjava.job.GenerationDataGroup;
 import dev.cobolonjava.job.SystemCatalog;
 import dev.cobolonjava.runtime.codepage.CodePage;
+import dev.cobolonjava.runtime.file.AlternateIndexPath;
 import dev.cobolonjava.runtime.file.DataSetAttributes;
 import dev.cobolonjava.runtime.file.PartitionedDataSet;
 import dev.cobolonjava.runtime.file.RecordFormat;
@@ -13,16 +14,22 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * {@code IDCAMS} (要件 FR-137)。
  *
  * <p>VSAM のデータセットを扱うユーティリティである。{@code SYSIN} に書いた制御文を
  * 上から順に実行する。実装したのは {@code REPRO}、{@code DELETE}、
- * {@code DEFINE CLUSTER}、{@code DEFINE GDG}、{@code LISTCAT} である。
+ * {@code DEFINE CLUSTER}、{@code DEFINE GDG}、{@code DEFINE ALTERNATEINDEX}、
+ * {@code DEFINE PATH}、{@code BLDINDEX}、{@code LISTCAT} である。
  *
  * <h2>復帰コードはいちばん大きいものが残る</h2>
  * <p>制御文ごとに復帰コードが立ち、ジョブステップの復帰コードは<b>そのうちいちばん大きい
@@ -31,13 +38,29 @@ import java.util.Locale;
  */
 public final class Idcams extends UtilityProgram {
 
+    /** {@code MAXCC}。{@code SET} で書き換えられる。 */
     private int highest;
+    /** {@code LASTCC}。直前の制御文の条件コードである。 */
+    private int last;
+    /** いま開いている {@code DO} の並び。 */
+    private final Deque<Group> open = new ArrayDeque<>();
+    /** 直前の {@code IF} が成り立ったか。{@code ELSE} が見る。無ければ {@code null}。 */
+    private Boolean decided;
+
+    /**
+     * {@code DO} から {@code END} まで。
+     *
+     * @param active 中の制御文を動かすか
+     * @param decided 閉じたあとの {@code ELSE} が見る答え
+     */
+    private record Group(boolean active, Boolean decided) {
+    }
 
     @Override
     public void run(Storage storage, ProgramContext context, DataView[] arguments) {
         highest = 0;
         for (String statement : statements(control(context, SYSIN))) {
-            execute(context, statement);
+            step(context, statement);
         }
         print(context, "IDC0002I IDCAMS PROCESSING COMPLETE. MAXIMUM CONDITION CODE WAS "
                 + highest);
@@ -47,25 +70,27 @@ public final class Idcams extends UtilityProgram {
     /**
      * 制御文をつなぐ。
      *
-     * <p>ハイフンで終わる行は次へ続く。{@code DEFINE} のように括弧が閉じていない行も続く。
+     * <p>ハイフンかプラスで終わる行は次へ続く。{@code DEFINE} のように括弧が閉じていない行も
+     * 続く。注釈はどこにでも書けて、行をまたいでもよい。
      */
     private static List<String> statements(List<String> lines) {
+        String text = Pattern.compile("/\\*.*?(\\*/|\\z)", Pattern.DOTALL)
+                .matcher(String.join("\n", lines)).replaceAll("");
         List<String> out = new ArrayList<>();
         StringBuilder current = new StringBuilder();
         int depth = 0;
-        for (String line : lines) {
-            String text = line.strip();
-            if (text.startsWith("/*")) {
-                continue;
-            }
-            boolean continued = text.endsWith("-");
+        for (String line : text.split("\n")) {
+            String each = line.strip();
+            boolean continued = each.endsWith("-") || each.endsWith("+");
             if (continued) {
-                text = text.substring(0, text.length() - 1).stripTrailing();
+                each = each.substring(0, each.length() - 1).stripTrailing();
             }
-            current.append(current.isEmpty() ? "" : " ").append(text);
-            depth += depthOf(text);
+            current.append(current.isEmpty() || each.isEmpty() ? "" : " ").append(each);
+            depth += depthOf(each);
             if (!continued && depth <= 0) {
-                out.add(current.toString());
+                if (!current.isEmpty()) {
+                    out.add(current.toString());
+                }
                 current.setLength(0);
                 depth = 0;
             }
@@ -74,6 +99,117 @@ public final class Idcams extends UtilityProgram {
             out.add(current.toString());
         }
         return out;
+    }
+
+    // ---- 条件で動きを変える制御文 ----
+
+    private boolean active() {
+        return open.isEmpty() || open.peek().active();
+    }
+
+    /** {@code IF} / {@code ELSE} / {@code DO} / {@code END} / {@code SET} を捌く。 */
+    private void step(ProgramContext context, String statement) {
+        List<String> words = words(statement);
+        if (words.isEmpty()) {
+            return;
+        }
+        switch (words.get(0).toUpperCase(Locale.ROOT)) {
+            case "IF" -> condition(context, statement);
+            case "ELSE" -> {
+                boolean run = decided != null && !decided;
+                decided = null;
+                branch(context, statement.substring(4), run, null);
+            }
+            case "END" -> {
+                if (!open.isEmpty()) {
+                    decided = open.pop().decided();
+                }
+            }
+            case "SET" -> {
+                decided = null;
+                if (active()) {
+                    set(statement);
+                }
+            }
+            default -> {
+                decided = null;
+                if (active()) {
+                    last = 0;
+                    execute(context, statement);
+                    print(context, "IDC0001I FUNCTION COMPLETED, HIGHEST CONDITION CODE WAS "
+                            + last);
+                }
+            }
+        }
+    }
+
+    /** {@code IF LASTCC|MAXCC 比較 n THEN 制御文 [ELSE 制御文]}。 */
+    private void condition(ProgramContext context, String statement) {
+        Matcher matcher = Pattern.compile("(?is)IF\\s+(LASTCC|MAXCC)\\s*"
+                + "(EQ|NE|GT|LT|GE|LE|\\^=|¬=|>=|<=|=|>|<)\\s*(\\d+)\\s+THEN\\b(.*)")
+                .matcher(statement);
+        if (!matcher.matches()) {
+            print(context, "IDC3202I IF IS NOT VALID: " + statement);
+            fail(12);
+            return;
+        }
+        int left = matcher.group(1).equalsIgnoreCase("MAXCC") ? highest : last;
+        int right = Integer.parseInt(matcher.group(3));
+        boolean met = switch (matcher.group(2).toUpperCase(Locale.ROOT)) {
+            case "EQ", "=" -> left == right;
+            case "NE", "^=", "¬=" -> left != right;
+            case "GT", ">" -> left > right;
+            case "LT", "<" -> left < right;
+            case "GE", ">=" -> left >= right;
+            default -> left <= right;
+        };
+        String rest = matcher.group(4);
+        Matcher other = Pattern.compile("(?i)\\sELSE\\b").matcher(rest);
+        boolean both = !rest.strip().toUpperCase(Locale.ROOT).startsWith("IF ") && other.find();
+        branch(context, both ? rest.substring(0, other.start()) : rest, met, met);
+        if (both) {
+            decided = null;
+            branch(context, rest.substring(other.end()), !met, null);
+        }
+    }
+
+    /**
+     * {@code THEN} か {@code ELSE} の後ろを動かす。
+     *
+     * @param run 動かすか
+     * @param answer 続く {@code ELSE} が見る答え
+     */
+    private void branch(ProgramContext context, String text, boolean run, Boolean answer) {
+        String body = text.strip();
+        if (body.toUpperCase(Locale.ROOT).matches("(?s)DO(\\s.*)?")) {
+            open.push(new Group(active() && run, answer));
+            decided = null;
+            if (body.length() > 2) {
+                step(context, body.substring(2).strip());
+            }
+            return;
+        }
+        if (!body.isEmpty()) {
+            open.push(new Group(active() && run, null));
+            step(context, body);
+            open.pop();
+        }
+        decided = answer;
+    }
+
+    /** {@code SET MAXCC|LASTCC = n}。 */
+    private void set(String statement) {
+        Matcher matcher = Pattern.compile("(?i)SET\\s+(LASTCC|MAXCC)\\s*(?:=|EQ)\\s*(\\d+)\\s*")
+                .matcher(statement);
+        if (!matcher.matches()) {
+            return;
+        }
+        int value = Math.min(16, Integer.parseInt(matcher.group(2)));
+        if (matcher.group(1).equalsIgnoreCase("MAXCC")) {
+            highest = value;
+        } else {
+            last = value;
+        }
     }
 
     private static int depthOf(String text) {
@@ -96,9 +232,14 @@ public final class Idcams extends UtilityProgram {
         String command = words.get(0).toUpperCase(Locale.ROOT);
         switch (command) {
             case "REPRO" -> repro(context, statement);
-            case "DELETE" -> delete(context, words);
-            case "DEFINE" -> define(context, statement);
-            case "LISTCAT" -> listcat(context, statement);
+            case "PRINT" -> dump(context, statement);
+            case "DELETE", "DEL" -> delete(context, statement);
+            case "DEFINE", "DEF" -> define(context, statement);
+            case "LISTCAT", "LISTC" -> listcat(context, statement);
+            case "BLDINDEX", "BIX" -> buildIndex(context, statement);
+            case "VERIFY", "VFY" -> {
+                // 閉じ損ねた VSAM の終わりを直す命令である。置き場のファイルには要らない
+            }
             default -> {
                 print(context, "IDC3003I COMMAND NOT SUPPORTED YET: " + command);
                 fail(12);
@@ -106,10 +247,15 @@ public final class Idcams extends UtilityProgram {
         }
     }
 
-    /** {@code REPRO INFILE(dd) OUTFILE(dd)} と {@code INDATASET/OUTDATASET}。 */
+    /**
+     * {@code REPRO INFILE(dd) OUTFILE(dd)} と {@code INDATASET/OUTDATASET}。
+     *
+     * <p>書き先が VSAM のクラスターなら<b>足し込む</b>。同じ鍵がもうあれば、そのレコードは
+     * 写さずに報せる ({@code REPLACE} を書けば置き換える)。VSAM でなければ書き直しである。
+     */
     private void repro(ProgramContext context, String statement) {
-        Path from = target(context, statement, "INFILE", "INDATASET", false);
-        Path to = target(context, statement, "OUTFILE", "OUTDATASET", true);
+        Path from = input(context, statement);
+        Path to = target(context, statement, "OUTFILE|OFILE", "OUTDATASET|ODS", true);
         if (from == null || to == null) {
             print(context, "IDC3202I REPRO NEEDS AN INPUT AND AN OUTPUT");
             fail(12);
@@ -121,23 +267,129 @@ public final class Idcams extends UtilityProgram {
             return;
         }
         byte[] bytes = readSound(context, from);
-        writeSound(context, to, bytes);
-        DataSetAttributes.read(from).write(to);
-        print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + records(from, bytes));
+        String cluster = DataSetAttributes.read(to).cluster();
+        if (cluster.isEmpty() && parameter(statement, "SKIP") == null
+                && parameter(statement, "COUNT") == null) {
+            writeSound(context, to, bytes);
+            DataSetAttributes.read(from).write(to);
+            print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + records(from, bytes));
+            return;
+        }
+        List<byte[]> records = extent(Records.split(bytes, DataSetAttributes.read(from)),
+                statement);
+        DataSetAttributes attributes = DataSetAttributes.read(cluster.isEmpty() ? from : to);
+        int longest = records.stream().mapToInt(each -> each.length).max().orElse(0);
+        if (!cluster.isEmpty() && longest > attributes.recordLength()) {
+            print(context, "IDC3302I ACTION ERROR: RECORD LENGTH " + longest
+                    + " IS GREATER THAN " + attributes.recordLength());
+            fail(12);
+            return;
+        }
+        int refused = 0;
+        if (cluster.startsWith("KSDS,")) {
+            String[] parts = cluster.split(",");
+            int length = number(parts[1], 0);
+            int offset = number(parts[2], 0);
+            boolean replacing = said(words(statement), "REPLACE") || said(words(statement), "REP");
+            TreeMap<byte[], byte[]> held = new TreeMap<>(SortField::compareBytes);
+            for (byte[] each : Records.split(readSound(context, to), attributes)) {
+                held.put(SortField.slice(each, offset, length, (byte) 0), each);
+            }
+            for (byte[] each : records) {
+                byte[] key = SortField.slice(each, offset, length, (byte) 0);
+                if (held.containsKey(key) && !replacing) {
+                    refused++;
+                } else {
+                    held.put(key, each);
+                }
+            }
+            write(context, to, new ArrayList<>(held.values()), attributes);
+        } else if (!cluster.isEmpty()) {
+            List<byte[]> held = new ArrayList<>(Records.split(readSound(context, to), attributes));
+            held.addAll(records);
+            write(context, to, held, attributes);
+        } else {
+            write(context, to, records, attributes);
+        }
+        if (refused > 0) {
+            print(context, "IDC3314I " + refused + " RECORD(S) WITH DUPLICATE KEYS NOT COPIED");
+            fail(8);
+        }
+        print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + (records.size() - refused));
     }
 
-    /** {@code DELETE 名前}。VSAM の目録から消すのにあたるのは、ファイルを消すことである。 */
-    private void delete(ProgramContext context, List<String> words) {
-        if (words.size() < 2) {
+    private static void write(ProgramContext context, Path to, List<byte[]> records,
+                              DataSetAttributes attributes) {
+        writeSound(context, to,
+                Records.join(records, attributes, context.codePage(), false).bytes());
+        attributes.write(to);
+    }
+
+    /** {@code SKIP(n)} と {@code COUNT(n)} の分だけを取る。 */
+    private static List<byte[]> extent(List<byte[]> records, String statement) {
+        String skip = parameter(statement, "SKIP");
+        String count = parameter(statement, "COUNT");
+        int from = Math.min(records.size(), skip == null ? 0 : Math.max(0, number(skip, 0)));
+        int many = count == null ? records.size() : Math.max(0, number(count, records.size()));
+        return records.subList(from, Math.min(records.size(), from + many));
+    }
+
+    /** {@code PRINT INFILE(dd) [CHARACTER|HEX|DUMP] [SKIP(n)] [COUNT(n)]}。 */
+    private void dump(ProgramContext context, String statement) {
+        Path from = input(context, statement);
+        if (from == null || !Files.isReadable(from)) {
+            print(context, "IDC3300I INPUT DATA SET NOT FOUND");
+            fail(12);
+            return;
+        }
+        List<String> words = words(statement);
+        boolean hex = said(words, "HEX") || said(words, "DUMP");
+        List<byte[]> records = extent(Records.split(readSound(context, from),
+                DataSetAttributes.read(from)), statement);
+        for (int i = 0; i < records.size(); i++) {
+            print(context, "RECORD " + (i + 1) + ": " + (hex
+                    ? java.util.HexFormat.of().withUpperCase().formatHex(records.get(i))
+                    : context.codePage().decode(records.get(i)).stripTrailing()));
+        }
+        print(context, "IDC0005I NUMBER OF RECORDS PROCESSED WAS " + records.size());
+    }
+
+    private static Path input(ProgramContext context, String statement) {
+        return target(context, statement, "INFILE|IFILE", "INDATASET|IDS", false);
+    }
+
+    /** {@code DELETE 名前} と {@code DELETE (名前 名前)}。 */
+    private void delete(ProgramContext context, String statement) {
+        String rest = statement.substring(words(statement).get(0).length()).strip();
+        List<String> names;
+        List<String> options;
+        if (rest.startsWith("(")) {
+            int close = closing(rest, 0);
+            names = words(rest.substring(1, close).replace(",", " "));
+            options = words(rest.substring(Math.min(rest.length(), close + 1)));
+        } else {
+            options = words(rest);
+            names = options.isEmpty() ? List.of() : List.of(options.get(0));
+        }
+        if (names.isEmpty()) {
             print(context, "IDC3202I DELETE NEEDS A NAME");
             fail(12);
             return;
         }
-        String name = unwrap(words.get(1));
-        if (said(words, "GDG")) {
-            deleteGroup(context, name, said(words, "FORCE"));
-            return;
+        for (String each : names) {
+            String name = unwrap(each);
+            // 世代データグループは、種類を書かなくても基底の名前で消せる
+            if (said(options, "GDG") || said(options, "GENERATIONDATAGROUP")
+                    || groupsOf(context).defined(name.toUpperCase(Locale.ROOT))) {
+                deleteGroup(context, name, said(options, "FORCE") || said(options, "FRC"));
+            } else {
+                deleteOne(context, name);
+            }
         }
+    }
+
+    /** VSAM の目録から消すのにあたるのは、ファイルを消すことである。 */
+    private void deleteOne(ProgramContext context, String name) {
         Path path = context.catalog().resolve(name);
         if (!Files.exists(path)) {
             print(context, "IDC3012I ENTRY " + name + " NOT FOUND");
@@ -145,9 +397,168 @@ public final class Idcams extends UtilityProgram {
             fail(8);
             return;
         }
+        for (String each : dependents(path)) {
+            Path dependent = path.resolveSibling(each);
+            if (Files.exists(dependent)) {
+                deleteOne(context, each);
+            }
+        }
+        String[] index = DataSetAttributes.clusterOf(path).split(",");
+        if (index[0].equals("AIX") && index.length == 5) {
+            relate(path.resolveSibling(index[4]), path.getFileName().toString(), false);
+        }
         remove(path);
         remove(DataSetAttributes.sidecarOf(path));
+        remove(path.resolveSibling(path.getFileName() + ".aix"));
         print(context, "IDC0550I ENTRY (A) " + name + " DELETED");
+    }
+
+    /** 消すと一緒に消えるもの。基本クラスターの代替索引と、それを指す経路である。 */
+    private static List<String> dependents(Path path) {
+        String cluster = DataSetAttributes.clusterOf(path);
+        if (!cluster.startsWith("KSDS,") && !cluster.startsWith(AlternateIndexPath.INDEX)) {
+            return List.of();
+        }
+        String[] parts = cluster.split(",");
+        List<String> out = new ArrayList<>(cluster.startsWith("KSDS,")
+                ? List.of(parts).subList(3, parts.length) : List.of());
+        String pointing = AlternateIndexPath.PATH + path.getFileName();
+        try (var files = Files.list(path.toAbsolutePath().getParent())) {
+            files.map(each -> each.getFileName().toString()).filter(each -> each.endsWith(".meta"))
+                    .map(each -> each.substring(0, each.length() - ".meta".length()))
+                    .filter(each -> pointing.equals(DataSetAttributes.clusterOf(path.resolveSibling(each))))
+                    .sorted().forEach(out::add);
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot list the entries around " + path, e);
+        }
+        return out;
+    }
+
+    /** 基本クラスターの覚え書きへ、代替索引の名前を足すか外す。 */
+    private static void relate(Path base, String index, boolean adding) {
+        DataSetAttributes attributes = DataSetAttributes.read(base);
+        if (!attributes.cluster().startsWith("KSDS,")) {
+            return;
+        }
+        List<String> parts = new ArrayList<>(List.of(attributes.cluster().split(",")));
+        parts.subList(3, parts.size()).removeIf(index::equals);
+        if (adding) {
+            parts.add(index);
+        }
+        attributes.withCluster(String.join(",", parts)).write(base);
+    }
+
+    /**
+     * {@code DEFINE ALTERNATEINDEX (NAME(名前) RELATE(基本クラスター) KEYS(長さ 位置) [UNIQUEKEY])}
+     * (暫定判断 P-203)。
+     *
+     * <p>重複を許すかの既定は {@code NONUNIQUEKEY}、鍵の既定は 64 バイト、位置 0 である。
+     * {@code NOUPGRADE} は受けるが、索引はいつもデータから組むので古くはならない。
+     */
+    private void defineIndex(ProgramContext context, String statement, Path path) {
+        String relate = parameter(statement, "RELATE|REL");
+        if (relate == null) {
+            print(context, "IDC3202I DEFINE ALTERNATEINDEX NEEDS RELATE()");
+            fail(12);
+            return;
+        }
+        Path base = context.catalog().resolve(unwrap(relate));
+        String cluster = DataSetAttributes.clusterOf(base);
+        if (!Files.exists(base) || !cluster.startsWith("KSDS,")) {
+            print(context, Files.exists(base) ? "IDC3202I RELATE(" + unwrap(relate) + ") IS NOT A KSDS"
+                    : "IDC3012I ENTRY " + unwrap(relate) + " NOT FOUND");
+            fail(12);
+            return;
+        }
+        String keys = parameter(statement, "KEYS");
+        List<String> parts = keys == null ? List.of("64", "0") : words(keys.replace(",", " "));
+        int length = number(parts.get(0), 0);
+        int offset = parts.size() > 1 ? number(parts.get(1), -1) : 0;
+        DataSetAttributes attributes = DataSetAttributes.read(base);
+        if (length < 1 || length > 255 || offset < 0 || offset + length > attributes.recordLength()) {
+            print(context, "IDC3202I KEYS() DOES NOT FIT THE BASE CLUSTER RECORD");
+            fail(12);
+            return;
+        }
+        List<String> options = words(statement.replaceAll("[(),]", " "));
+        boolean unique = said(options, "UNIQUEKEY") || said(options, "UNQK");
+        writeBytes(path, new byte[0]);
+        attributes.withCluster(AlternateIndexPath.INDEX + length + "," + offset + "," + (unique ? "U" : "N")
+                + "," + base.getFileName()).write(path);
+        relate(base, path.getFileName().toString(), true);
+        defined(context);
+    }
+
+    /** {@code DEFINE PATH (NAME(名前) PATHENTRY(代替索引か基本クラスター))}。 */
+    private void definePath(ProgramContext context, String statement, Path path) {
+        String entry = parameter(statement, "PATHENTRY|PENT");
+        Path target = entry == null ? null : context.catalog().resolve(unwrap(entry));
+        String cluster = target == null || !Files.exists(target) ? "" : DataSetAttributes.clusterOf(target);
+        if (!cluster.startsWith("KSDS,") && !cluster.startsWith(AlternateIndexPath.INDEX)) {
+            print(context, entry == null ? "IDC3202I DEFINE PATH NEEDS PATHENTRY()"
+                    : "IDC3012I ENTRY " + unwrap(entry) + " NOT FOUND");
+            fail(12);
+            return;
+        }
+        writeBytes(path, new byte[0]);
+        DataSetAttributes.read(target).withCluster(AlternateIndexPath.PATH + target.getFileName()).write(path);
+        defined(context);
+    }
+
+    private static void defined(ProgramContext context) {
+        print(context, "IDC0508I DATA ALLOCATION STATUS FOR VOLUME LOCAL IS 0");
+        print(context, "IDC0181I STORAGECLASS USED IS LOCAL");
+    }
+
+    /**
+     * {@code BLDINDEX INDATASET(基本クラスター) OUTDATASET(代替索引か経路)}。
+     *
+     * <p>索引はデータから組むので、書き出すものは無い。確かめるのは、{@code UNIQUEKEY} の索引に
+     * 同じ値のレコードが無いことである。
+     */
+    private void buildIndex(ProgramContext context, String statement) {
+        String from = named(statement, "INFILE|IFILE", "INDATASET|IDS");
+        String to = named(statement, "OUTFILE|OFILE", "OUTDATASET|ODS");
+        if (from == null || to == null) {
+            print(context, "IDC3202I BLDINDEX NEEDS AN INPUT AND AN OUTPUT");
+            fail(12);
+            return;
+        }
+        Path base = AlternateIndexPath.baseOf(context.catalog().resolve(from));
+        Path index = context.catalog().resolve(to);
+        String cluster = DataSetAttributes.clusterOf(index);
+        if (cluster.startsWith(AlternateIndexPath.PATH)) {
+            index = index.resolveSibling(cluster.substring(AlternateIndexPath.PATH.length()));
+            cluster = DataSetAttributes.clusterOf(index);
+        }
+        String[] parts = cluster.split(",");
+        if (!cluster.startsWith(AlternateIndexPath.INDEX) || !parts[4].equals(base.getFileName().toString())) {
+            print(context, "IDC3202I " + to + " IS NOT AN ALTERNATE INDEX OVER " + from);
+            fail(12);
+            return;
+        }
+        if (parts[3].equals("U")) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            int repeated = 0;
+            for (byte[] each : Records.split(readSound(context, base), DataSetAttributes.read(base))) {
+                byte[] key = SortField.slice(each, number(parts[2], 0), number(parts[1], 0), (byte) 0);
+                if (!seen.add(java.util.HexFormat.of().formatHex(key))) {
+                    repeated++;
+                }
+            }
+            if (repeated > 0) {
+                print(context, repeated + " RECORD(S) REPEAT AN ALTERNATE KEY OF THE UNIQUEKEY INDEX " + to);
+                fail(8);
+                return;
+            }
+        }
+        print(context, "IDC0652I " + to + " SUCCESSFULLY BUILT");
+    }
+
+    private static String named(String statement, String byDd, String byName) {
+        String written = parameter(statement, byDd);
+        written = written == null ? parameter(statement, byName) : written;
+        return written == null ? null : unwrap(written);
     }
 
     /**
@@ -157,7 +568,7 @@ public final class Idcams extends UtilityProgram {
      * {@code KEYS} と {@code INDEXED} を読み、サイドカーへ残す。
      */
     private void define(ProgramContext context, String statement) {
-        String group = parameter(statement, "GDG");
+        String group = parameter(statement, "GDG|GENERATIONDATAGROUP");
         if (group != null) {
             defineGroup(context, group);
             return;
@@ -174,17 +585,44 @@ public final class Idcams extends UtilityProgram {
             fail(12);
             return;
         }
-        int length = 80;
-        String size = parameter(statement, "RECORDSIZE");
+        Matcher type = Pattern.compile("(?i)\\S+\\s+(ALTERNATEINDEX|AIX|PATH)\\b.*", Pattern.DOTALL)
+                .matcher(statement.strip());
+        if (type.matches()) {
+            if (type.group(1).equalsIgnoreCase("PATH")) {
+                definePath(context, statement, path);
+            } else {
+                defineIndex(context, statement, path);
+            }
+            return;
+        }
+        boolean clustered = parameter(statement, "CLUSTER|CL") != null;
+        // クラスターの既定は 4089 である
+        int length = clustered ? 4089 : 80;
+        String size = parameter(statement, "RECORDSIZE|RECSZ");
         if (size != null) {
             // (平均 最大) の形である。切り出し方を決めるのは最大のほうである
             List<String> parts = words(size.replace(",", " "));
             length = number(parts.get(parts.size() - 1), length);
         }
         writeBytes(path, new byte[0]);
-        new DataSetAttributes(RecordFormat.FIXED, length, context.codePage()).write(path);
+        new DataSetAttributes(RecordFormat.FIXED, length, context.codePage())
+                .withCluster(clustered ? organization(statement) : "").write(path);
         print(context, "IDC0508I DATA ALLOCATION STATUS FOR VOLUME LOCAL IS 0");
         print(context, "IDC0181I STORAGECLASS USED IS LOCAL");
+    }
+
+    /** 編成と鍵。{@code KEYS} を書かない索引編成は、頭の 64 バイトが鍵である。 */
+    private static String organization(String statement) {
+        List<String> words = words(statement.replaceAll("[(),]", " "));
+        if (said(words, "NONINDEXED") || said(words, "NIXD")) {
+            return "ESDS";
+        }
+        if (said(words, "NUMBERED") || said(words, "NUMD")) {
+            return "RRDS";
+        }
+        String keys = parameter(statement, "KEYS");
+        List<String> parts = keys == null ? List.of("64", "0") : words(keys.replace(",", " "));
+        return "KSDS," + parts.get(0) + "," + (parts.size() > 1 ? parts.get(1) : "0");
     }
 
     /**
@@ -273,7 +711,8 @@ public final class Idcams extends UtilityProgram {
 
     /** {@code LISTCAT}。目録の一覧にあたるのは、置き場にあるファイルの一覧である。 */
     private void listcat(ProgramContext context, String statement) {
-        String entries = parameter(statement, "ENTRIES");
+        String entries = parameter(statement, "ENTRIES|ENT");
+        String level = parameter(statement, "LEVEL|LVL");
         Path directory = context.catalog().directory();
         GenerationDataGroup groups = groupsOf(context);
         // 並べるのは目録である。置き場に残っていても、載っていなければ名前では引けない
@@ -293,13 +732,21 @@ public final class Idcams extends UtilityProgram {
             names.addAll(groups.bases());
             names.sort(PartitionedDataSet.order(context.codePage()));
         }
+        if (level != null) {
+            String prefix = unwrap(level).toUpperCase(Locale.ROOT) + ".";
+            names.removeIf(name -> !name.toUpperCase(Locale.ROOT).startsWith(prefix));
+        }
         for (String name : names) {
             Path path = context.catalog().resolve(name);
             if (groups.defined(name)) {
                 // 基底は置き場に実体を持たない。登録だけがある (要件 FR-114)
                 print(context, "GDG ----------- " + name);
             } else if (Files.exists(path) && system.isCataloged(name)) {
-                print(context, "NONVSAM ------- " + name);
+                String cluster = DataSetAttributes.clusterOf(path);
+                print(context, (cluster.isEmpty() ? "NONVSAM ------- "
+                        : cluster.startsWith(AlternateIndexPath.INDEX) ? "AIX ----------- "
+                        : cluster.startsWith(AlternateIndexPath.PATH) ? "PATH ---------- "
+                        : "CLUSTER ------- ") + name);
             } else {
                 print(context, "IDC3012I ENTRY " + name + " NOT FOUND");
                 fail(4);
@@ -323,7 +770,7 @@ public final class Idcams extends UtilityProgram {
         try (var stream = Files.list(directory)) {
             stream.map(path -> path.getFileName().toString())
                     // 点で始まるのは覚え書きである。データセットの名前は点で始まらない
-                    .filter(name -> !name.endsWith(".meta") && !name.startsWith("."))
+                    .filter(name -> !name.endsWith(".meta") && !name.endsWith(".aix") && !name.startsWith("."))
                     .forEach(names::add);
         } catch (IOException e) {
             throw new UncheckedIOException("cannot list " + directory, e);
@@ -352,8 +799,22 @@ public final class Idcams extends UtilityProgram {
         return writing ? created(context, unwrap(name)) : opened(context, unwrap(name));
     }
 
-    /** {@code 鍵(値)} の値。書かれていなければ {@code null}。 */
-    private static String parameter(String statement, String key) {
+    /**
+     * {@code 鍵(値)} の値。書かれていなければ {@code null}。
+     *
+     * @param keys 綴りと省いた綴りを {@code |} でつないだもの
+     */
+    private static String parameter(String statement, String keys) {
+        for (String key : keys.split("\\|")) {
+            String value = one(statement, key);
+            if (value != null) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    private static String one(String statement, String key) {
         String upper = statement.toUpperCase(Locale.ROOT);
         int at = 0;
         while (true) {
@@ -363,8 +824,13 @@ public final class Idcams extends UtilityProgram {
             }
             int after = at + key.length();
             boolean standalone = at == 0 || !Character.isLetterOrDigit(upper.charAt(at - 1));
-            if (standalone && after < statement.length() && statement.charAt(after) == '(') {
-                return statement.substring(after + 1, closing(statement, after));
+            // 鍵と括弧の間は空いていてもよい
+            int paren = after;
+            while (paren < statement.length() && statement.charAt(paren) == ' ') {
+                paren++;
+            }
+            if (standalone && paren < statement.length() && statement.charAt(paren) == '(') {
+                return statement.substring(paren + 1, closing(statement, paren));
             }
             at = after;
         }
@@ -431,6 +897,7 @@ public final class Idcams extends UtilityProgram {
     }
 
     private void fail(int code) {
+        last = Math.max(last, code);
         highest = Math.max(highest, code);
     }
 }

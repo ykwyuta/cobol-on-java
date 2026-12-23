@@ -94,19 +94,59 @@ class SqlBlockParserTest {
     }
 
     @Test
-    @DisplayName("動的 SQL、WHENEVER、位置づけ更新、FOR UPDATE、修飾名は名前をつけて断る")
+    @DisplayName("形の崩れた文は名前をつけて断る")
     void rejectsWhatItCannotTranslate() {
         for (String[] rejected : List.of(
-                new String[] {"EXEC SQL PREPARE S1 FROM :TEXT END-EXEC", "PREPARE"},
-                new String[] {"EXEC SQL WHENEVER SQLERROR GO TO X END-EXEC", "WHENEVER"},
-                new String[] {"EXEC SQL UPDATE T SET A = 1 WHERE CURRENT OF C END-EXEC", "CURRENT OF"},
-                new String[] {"EXEC SQL DECLARE C CURSOR FOR SELECT A FROM T FOR UPDATE END-EXEC",
-                        "FOR UPDATE"},
-                new String[] {"EXEC SQL SELECT A INTO :G.A FROM T END-EXEC", "qualified"},
+                new String[] {"EXEC SQL DESCRIBE TABLE :T INTO :DA END-EXEC", "DESCRIBE"},
+                new String[] {"EXEC SQL DESCRIBE S1 INTO :DA USING BOTH END-EXEC", "USING NAMES"},
+                new String[] {"EXEC SQL OPEN C1 USING DESCRIPTOR :DA, :DB END-EXEC", "one SQLDA"},
+                new String[] {"EXEC SQL WHENEVER SQLERROR STOP END-EXEC", "CONTINUE or GO TO"},
+                new String[] {"EXEC SQL SET :A = 1, :B = 2 END-EXEC", "one host variable"},
                 new String[] {"EXEC SQL SELECT A FROM T END-EXEC", "INTO ... FROM"})) {
             IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                     () -> SqlBlockParser.parse(rejected[0]), rejected[0]);
             assertTrue(failure.getMessage().contains(rejected[1]), failure.getMessage());
         }
+    }
+
+    @Test
+    @DisplayName("WHENEVER、位置づけ更新、修飾名、SET と VALUES の受取り、行を返さない文 (P-202)")
+    void readsTheOtherStatements() {
+        assertEquals(new SqlBlockParser.Whenever("NOT FOUND", "END-OF-DATA"),
+                SqlBlockParser.parse("EXEC SQL WHENEVER NOT FOUND GO TO :END-OF-DATA END-EXEC"));
+        assertEquals(new SqlBlockParser.Whenever("SQLERROR", "X"),
+                SqlBlockParser.parse("EXEC SQL WHENEVER SQLERROR GOTO X END-EXEC"));
+        assertEquals(new SqlBlockParser.Whenever("SQLWARNING", null),
+                SqlBlockParser.parse("EXEC SQL WHENEVER SQLWARNING CONTINUE END-EXEC"));
+
+        assertEquals("UPDATE T SET A = ? WHERE CURRENT OF ACC_CUR", assertInstanceOf(Executable.class,
+                SqlBlockParser.parse("EXEC SQL UPDATE T SET A = :A WHERE CURRENT OF ACC-CUR END-EXEC")).sql());
+        assertEquals("SELECT A FROM T FOR UPDATE OF A", assertInstanceOf(CursorDeclaration.class,
+                SqlBlockParser.parse("EXEC SQL DECLARE C CURSOR FOR SELECT A FROM T FOR UPDATE OF A END-EXEC"))
+                .sql());
+
+        Executable qualified = assertInstanceOf(Executable.class, SqlBlockParser.parse(
+                "EXEC SQL SELECT A INTO :G.A:G.I FROM T WHERE B = :H.K.B END-EXEC"));
+        assertEquals(List.of(new HostRef("A OF G", "I OF G")), qualified.outputs());
+        assertEquals(List.of(host("B OF K OF H")), qualified.inputs());
+
+        Executable set = assertInstanceOf(Executable.class,
+                SqlBlockParser.parse("EXEC SQL SET :TS = CURRENT TIMESTAMP - :D DAYS END-EXEC"));
+        assertEquals(SqlOperation.SELECT_ONE, set.operation());
+        assertEquals("VALUES (CURRENT TIMESTAMP - ? DAYS)", set.sql());
+        assertEquals(List.of(host("TS")), set.outputs());
+        assertEquals(List.of(host("D")), set.inputs());
+        assertEquals("VALUES (1)", assertInstanceOf(Executable.class,
+                SqlBlockParser.parse("EXEC SQL VALUES (1) INTO :A END-EXEC")).sql());
+
+        for (String sql : List.of("SAVEPOINT S1 ON ROLLBACK RETAIN CURSORS", "ROLLBACK TO SAVEPOINT S1",
+                "SET CURRENT SCHEMA = 'A'", "LOCK TABLE T IN SHARE MODE")) {
+            Executable passed = assertInstanceOf(Executable.class,
+                    SqlBlockParser.parse("EXEC SQL " + sql + " END-EXEC"));
+            assertEquals(SqlOperation.UPDATE, passed.operation());
+            assertEquals(sql, passed.sql());
+        }
+        assertInstanceOf(SqlBlockParser.TableDeclaration.class,
+                SqlBlockParser.parse("EXEC SQL BEGIN DECLARE SECTION END-EXEC"));
     }
 }

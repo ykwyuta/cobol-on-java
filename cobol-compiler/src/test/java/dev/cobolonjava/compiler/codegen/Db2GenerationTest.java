@@ -91,6 +91,16 @@ class Db2GenerationTest {
         }
 
         @Override
+        public SqlOutcome query(String sql, boolean describeOnly, dev.cobolonjava.db2.SqlRowSink sink,
+                CobolSession session, UnitOfWork unit) {
+            assertTrue(describeOnly);
+            sink.columns(sql.startsWith("SELECT") ? List.of(
+                    new dev.cobolonjava.db2.SqlColumn("NAME", 452, 10, false),
+                    new dev.cobolonjava.db2.SqlColumn("AMOUNT", 484, 0x0702, true)) : List.of());
+            return SqlOutcome.success(-1);
+        }
+
+        @Override
         public SqlOutcome execute(SqlPlan plan, SqlBindings values, CobolSession session, UnitOfWork unit) {
             plans.add(plan);
             bindings.add(values);
@@ -103,6 +113,9 @@ class Db2GenerationTest {
                     yield SqlOutcome.success(1);
                 }
                 case FETCH_CURSOR -> new SqlOutcome(100, "02000", 0, List.of(), false);
+                case DELETE -> !plan.normalizedSql().endsWith("WARN") ? SqlOutcome.success(1)
+                        : new SqlOutcome(0, "01004", 1, List.of(new dev.cobolonjava.db2.SqlDiagnostic(
+                                0, "01004", "ASSIGN", "SQLWARN1")), false);
                 default -> SqlOutcome.success(1);
             };
         }
@@ -131,6 +144,12 @@ class Db2GenerationTest {
         "01  HV-BALANCE PIC S9(8)V99 COMP-3 VALUE 12.34.",
         "01  HV-GROUP.",
         "    05  HV-PART PIC X(2).",
+        "01  HV-TEXT PIC X(40).",
+        "01  HV-FLOAT COMP-2.",
+        "01  HV-NAT PIC N(4) USAGE NATIONAL.",
+        "01  HV-VAR.",
+        "    49  HV-LEN PIC S9(4) COMP.",
+        "    49  HV-DATA PIC X(40).",
         "EXEC SQL DECLARE ACC-CURSOR CURSOR FOR",
         "    SELECT ACCOUNT_NAME FROM ACCOUNT",
         "    WHERE ACCOUNT_NUMBER = :HV-NUMBER",
@@ -148,35 +167,9 @@ class Db2GenerationTest {
         return source(lines.toArray(String[]::new));
     }
 
-    @Test
-    @DisplayName("SELECT INTO・UPDATE・cursor・COMMIT を計画と host variable にして executor へ渡し、SQLCA を書き戻す")
-    void executesTranslatedSql() throws ReflectiveOperationException {
-        CobolCompiler.Result result = CobolCompiler.with(new Db2SystemCopyBookResolver())
-                .compile("SQLPGM.cbl", program(
-                        "EXEC SQL SELECT ACCOUNT_NAME INTO :HV-NAME",
-                        "     FROM ACCOUNT WHERE ACCOUNT_NUMBER = :HV-NUMBER",
-                        "END-EXEC",
-                        "IF SQLCODE NOT = 0 OR HV-NAME NOT = 'ALICE'",
-                        "    GOBACK",
-                        "END-IF",
-                        "EXEC SQL UPDATE ACCOUNT SET ACCOUNT_BALANCE = :HV-BALANCE",
-                        "     WHERE ACCOUNT_NUMBER = :HV-NUMBER",
-                        "END-EXEC",
-                        "EXEC SQL OPEN ACC-CURSOR END-EXEC",
-                        "EXEC SQL FETCH ACC-CURSOR INTO :HV-NAME END-EXEC",
-                        "IF SQLCODE = 100 AND SQLSTATE = '02000'",
-                        "   AND SQLCAID = 'SQLCA'",
-                        "    MOVE 'PASS' TO LK-AREA",
-                        "END-IF",
-                        "EXEC SQL CLOSE ACC-CURSOR END-EXEC",
-                        "EXEC SQL COMMIT WORK END-EXEC",
-                        "GOBACK."));
-        assertTrue(result.succeeded(), result.diagnostics().toString());
-
+    private static String run(CobolCompiler.Result result, FakeUnit unit, FakeExecutor executor) {
         Loader loader = new Loader();
         Class<?> type = loader.define(result.className(), result.classFile());
-        FakeUnit unit = new FakeUnit();
-        FakeExecutor executor = new FakeExecutor();
         UnitOfWorkPort port = new UnitOfWorkPort() {
             @Override
             public Db2ExecutionProfile profile() {
@@ -210,8 +203,173 @@ class Db2GenerationTest {
             execution.bind(session);
             session.runMain("SQLPGM", area.whole());
         }
+        return dev.cobolonjava.runtime.codepage.CodePages.DEFAULT.decode(area.array());
+    }
 
-        assertEquals("PASS", dev.cobolonjava.runtime.codepage.CodePages.DEFAULT.decode(area.array()));
+    @Test
+    @DisplayName("PREPARE・EXECUTE・EXECUTE IMMEDIATE・準備した文の cursor を executor へ渡す (P-202)")
+    void executesDynamicSql() {
+        CobolCompiler.Result result = CobolCompiler.with(new Db2SystemCopyBookResolver())
+                .compile("SQLPGM.cbl", program(
+                        "EXEC SQL EXECUTE S1 END-EXEC",
+                        "IF SQLCODE NOT = -514 GOBACK END-IF",
+                        "MOVE 'DELETE FROM T WHERE A = ?' TO HV-TEXT",
+                        "EXEC SQL PREPARE S1 FROM :HV-TEXT END-EXEC",
+                        "EXEC SQL EXECUTE S1 USING :HV-NUMBER END-EXEC",
+                        "MOVE 12 TO HV-LEN",
+                        "MOVE 'DROP TABLE T XXXX' TO HV-DATA",
+                        "EXEC SQL EXECUTE IMMEDIATE :HV-VAR END-EXEC",
+                        "EXEC SQL DECLARE DYN-CURSOR CURSOR FOR S2 END-EXEC",
+                        "EXEC SQL PREPARE S2 FROM 'SELECT A FROM T WHERE B = ?'",
+                        "END-EXEC",
+                        "EXEC SQL OPEN DYN-CURSOR USING :HV-NUMBER END-EXEC",
+                        "EXEC SQL FETCH DYN-CURSOR INTO :HV-NAME END-EXEC",
+                        "EXEC SQL CLOSE DYN-CURSOR END-EXEC",
+                        "EXEC SQL EXECUTE S2 USING :HV-NUMBER END-EXEC",
+                        "IF SQLCODE = -518 MOVE 'PASS' TO LK-AREA END-IF",
+                        "GOBACK."));
+        assertTrue(result.succeeded(), result.diagnostics().toString());
+        FakeExecutor executor = new FakeExecutor();
+
+        assertEquals("PASS", run(result, new FakeUnit(), executor));
+        assertEquals(List.of("DELETE FROM T WHERE A = ?", "DROP TABLE T", "SELECT A FROM T WHERE B = ?",
+                "SELECT A FROM T WHERE B = ?", "SELECT A FROM T WHERE B = ?"),
+                executor.plans.stream().map(SqlPlan::normalizedSql).toList());
+        assertEquals(List.of(SqlOperation.DELETE, SqlOperation.UPDATE, SqlOperation.OPEN_CURSOR,
+                SqlOperation.FETCH_CURSOR, SqlOperation.CLOSE_CURSOR),
+                executor.plans.stream().map(SqlPlan::operation).toList());
+        assertEquals(1, executor.bindings.get(0).values().size());
+        assertEquals(1, executor.bindings.get(2).values().size());
+    }
+
+    @Test
+    @DisplayName("DESCRIBEとPREPARE INTOは列の形をSQLDAへ置き、USING DESCRIPTORは指す先をhost variableにする (P-202)")
+    void describesAndBindsThroughAnSqlda() {
+        String text = program(
+                "EXEC SQL DECLARE DYN-CURSOR CURSOR FOR S2 END-EXEC",
+                "MOVE 1 TO SQLN",
+                "EXEC SQL PREPARE S2 INTO :SQLDA FROM 'SELECT A, B FROM T'",
+                "END-EXEC",
+                "IF SQLCODE NOT = 236 OR SQLD NOT = 2 GOBACK END-IF",
+                "MOVE 750 TO SQLN",
+                "EXEC SQL DESCRIBE S2 INTO :SQLDA END-EXEC",
+                "IF SQLTYPE(1) NOT = 452 OR SQLLEN(1) NOT = 10 OR",
+                "   SQLNAMEL(1) NOT = 4 OR SQLNAMEC(1) NOT = 'NAME' OR",
+                "   SQLTYPE(2) NOT = 485 OR SQLLEN(2) NOT = 1794 GOBACK",
+                "END-IF",
+                "SET SQLDATA(1) TO ADDRESS OF HV-NAME",
+                "SET SQLDATA(2) TO ADDRESS OF HV-AMOUNT",
+                "SET SQLIND(2) TO ADDRESS OF HV-IND",
+                "EXEC SQL OPEN DYN-CURSOR END-EXEC",
+                "EXEC SQL FETCH DYN-CURSOR USING DESCRIPTOR :SQLDA",
+                "END-EXEC",
+                "EXEC SQL PREPARE S1 FROM 'DELETE FROM T' END-EXEC",
+                "EXEC SQL DESCRIBE S1 INTO :SQLDA END-EXEC",
+                "IF SQLD NOT = 0 GOBACK END-IF",
+                "MOVE 1 TO SQLD",
+                "EXEC SQL EXECUTE S1 USING DESCRIPTOR :SQLDA END-EXEC",
+                "SET SQLDATA(1) TO NULL",
+                "EXEC SQL EXECUTE S1 USING DESCRIPTOR :SQLDA END-EXEC",
+                "IF SQLCODE = -804 MOVE 'PASS' TO LK-AREA END-IF",
+                "GOBACK.").replace("       LINKAGE SECTION.", "       EXEC SQL INCLUDE SQLDA END-EXEC.\n"
+                        + "       01  HV-AMOUNT PIC S9(5)V99 COMP-3.\n       01  HV-IND PIC S9(4) COMP.\n"
+                        + "       LINKAGE SECTION.");
+        CobolCompiler.Result result = CobolCompiler.with(new Db2SystemCopyBookResolver())
+                .compile("SQLPGM.cbl", text);
+        assertTrue(result.succeeded(), result.diagnostics().toString());
+        FakeExecutor executor = new FakeExecutor();
+
+        assertEquals("PASS", run(result, new FakeUnit(), executor));
+        assertEquals(List.of(SqlOperation.OPEN_CURSOR, SqlOperation.FETCH_CURSOR, SqlOperation.DELETE),
+                executor.plans.stream().map(SqlPlan::operation).toList());
+        List<SqlHostVariable> fetched = executor.bindings.get(1).values();
+        assertEquals(List.of(10, 4), fetched.stream().map(each -> each.value().length()).toList());
+        assertEquals(new SqlValueDescriptor.PackedDecimal(7, 2, true), fetched.get(1).descriptor());
+        assertEquals(2, fetched.get(1).nullIndicator().length());
+        assertEquals(SqlBindingMode.INPUT, executor.bindings.get(2).values().get(0).mode());
+    }
+
+    @Test
+    @DisplayName("WHENEVER は後ろの SQL に効き、CONTINUE で解ける。警告は SQLWARN0 でも移る (P-202)")
+    void transfersControlByWhenever() {
+        CobolCompiler.Result result = CobolCompiler.with(new Db2SystemCopyBookResolver())
+                .compile("SQLPGM.cbl", program(
+                        "MAIN-PARA.",
+                        "EXEC SQL WHENEVER NOT FOUND GO TO :NO-ROW END-EXEC",
+                        "EXEC SQL WHENEVER SQLERROR GO TO FAILED END-EXEC",
+                        "EXEC SQL WHENEVER SQLWARNING GOTO WARNED END-EXEC",
+                        "EXEC SQL OPEN ACC-CURSOR END-EXEC",
+                        "EXEC SQL FETCH ACC-CURSOR INTO :HV-NAME END-EXEC",
+                        "GOBACK.",
+                        "NO-ROW.",
+                        "MOVE 'N' TO LK-AREA(1:1)",
+                        "EXEC SQL EXECUTE NOWHERE END-EXEC",
+                        "GOBACK.",
+                        "FAILED.",
+                        "MOVE 'E' TO LK-AREA(2:1)",
+                        "EXEC SQL DELETE FROM WARN END-EXEC",
+                        "GOBACK.",
+                        "WARNED.",
+                        "MOVE 'W' TO LK-AREA(3:1)",
+                        "EXEC SQL WHENEVER SQLERROR CONTINUE END-EXEC",
+                        "EXEC SQL EXECUTE NOWHERE END-EXEC",
+                        "IF SQLCODE = -514 MOVE 'C' TO LK-AREA(4:1) END-IF",
+                        "GOBACK."));
+        assertTrue(result.succeeded(), result.diagnostics().toString());
+        assertEquals("NEWC", run(result, new FakeUnit(), new FakeExecutor()));
+    }
+
+    @Test
+    @DisplayName("VARCHAR・浮動小数点・国別・修飾名の host variable を形のまま渡す (P-202)")
+    void bindsEveryHostVariableShape() {
+        CobolCompiler.Result result = CobolCompiler.with(new Db2SystemCopyBookResolver())
+                .compile("SQLPGM.cbl", program(
+                        "EXEC SQL INSERT INTO T VALUES(:HV-VAR, :HV-FLOAT,",
+                        "    :HV-NAT, :HV-GROUP.HV-PART)",
+                        "END-EXEC",
+                        "EXEC SQL DECLARE UPD-CURSOR CURSOR FOR",
+                        "    SELECT A FROM T FOR UPDATE END-EXEC",
+                        "EXEC SQL OPEN UPD-CURSOR END-EXEC",
+                        "GOBACK."));
+        assertTrue(result.succeeded(), result.diagnostics().toString());
+        FakeExecutor executor = new FakeExecutor();
+        run(result, new FakeUnit(), executor);
+        assertEquals(List.of("VariableCharacter", "FloatingPoint", "NationalCharacter", "FixedCharacter"),
+                executor.bindings.get(0).values().stream()
+                        .map(value -> value.descriptor().getClass().getSimpleName()).toList());
+        assertTrue(executor.plans.get(1).cursorOptions().forUpdate());
+    }
+
+    @Test
+    @DisplayName("SELECT INTO・UPDATE・cursor・COMMIT を計画と host variable にして executor へ渡し、SQLCA を書き戻す")
+    void executesTranslatedSql() {
+        CobolCompiler.Result result = CobolCompiler.with(new Db2SystemCopyBookResolver())
+                .compile("SQLPGM.cbl", program(
+                        "EXEC SQL SELECT ACCOUNT_NAME INTO :HV-NAME",
+                        "     FROM ACCOUNT WHERE ACCOUNT_NUMBER = :HV-NUMBER",
+                        "END-EXEC",
+                        "IF SQLCODE NOT = 0 OR HV-NAME NOT = 'ALICE'",
+                        "    GOBACK",
+                        "END-IF",
+                        "EXEC SQL UPDATE ACCOUNT SET ACCOUNT_BALANCE = :HV-BALANCE",
+                        "     WHERE ACCOUNT_NUMBER = :HV-NUMBER",
+                        "END-EXEC",
+                        "EXEC SQL OPEN ACC-CURSOR END-EXEC",
+                        "EXEC SQL FETCH ACC-CURSOR INTO :HV-NAME END-EXEC",
+                        "IF SQLCODE = 100 AND SQLSTATE = '02000'",
+                        "   AND SQLCAID = 'SQLCA'",
+                        "    MOVE 'PASS' TO LK-AREA",
+                        "END-IF",
+                        "EXEC SQL CLOSE ACC-CURSOR END-EXEC",
+                        "EXEC SQL COMMIT WORK END-EXEC",
+                        "GOBACK."));
+        assertTrue(result.succeeded(), result.diagnostics().toString());
+
+        FakeUnit unit = new FakeUnit();
+        FakeExecutor executor = new FakeExecutor();
+        String area = run(result, unit, executor);
+
+        assertEquals("PASS", area);
         assertEquals(List.of(SqlOperation.SELECT_ONE, SqlOperation.UPDATE, SqlOperation.OPEN_CURSOR,
                 SqlOperation.FETCH_CURSOR, SqlOperation.CLOSE_CURSOR),
                 executor.plans.stream().map(SqlPlan::operation).toList());
@@ -237,7 +395,7 @@ class Db2GenerationTest {
     @DisplayName("翻訳できない SQL、SQLCA の無い program、宣言の無い cursor、群の host variable は断る")
     void rejectsUntranslatableSql() {
         for (String[] rejected : List.of(
-                new String[] {"EXEC SQL PREPARE S1 FROM :HV-NAME END-EXEC", "PREPARE"},
+                new String[] {"EXEC SQL EXECUTE S1 USING DESCRIPTOR :HV-NAME END-EXEC", "must be a group item"},
                 new String[] {"EXEC SQL OPEN OTHER-CURSOR END-EXEC", "not declared before use"},
                 new String[] {"EXEC SQL SELECT A INTO :HV-GROUP FROM T END-EXEC",
                         "must be CHAR, packed, zoned or binary"})) {

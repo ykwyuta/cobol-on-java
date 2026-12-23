@@ -88,10 +88,13 @@ public final class CobolCicsTaskProgram implements CicsTaskProgramPort {
             ProgramId program = definition.initialProgram();
             CicsPayload payload = input;
             int transfers = 0;
+            Storage commarea = Storage.copyOf(payload.commarea());
             while (true) {
-                Storage commarea = Storage.copyOf(payload.commarea());
                 execution.startProgram(program.value());
+                execution.enterCommarea(commarea.size());
                 try {
+                    // XCTLで同じprogramへ戻っても、新しいWORKING-STORAGEで始まる
+                    session.cancel(program.value());
                     CobolCallResult result = commarea.size() == 0
                             ? session.runMain(program.value())
                             : session.runMain(program.value(), commarea.whole());
@@ -121,6 +124,13 @@ public final class CobolCicsTaskProgram implements CicsTaskProgramPort {
                     }
                     program = control.target();
                     payload = control.payload();
+                    commarea = Storage.copyOf(payload.commarea());
+                } catch (CicsAbendExit exit) {
+                    if (exit.level() != execution.currentLevel()) {
+                        throw exit;
+                    }
+                    // abend exitのprogramは、終わったprogramのCOMMAREAを受け取る
+                    program = exit.program();
                 }
             }
         }

@@ -36,6 +36,51 @@ import org.junit.jupiter.api.Test;
 class DriverManagedSqlExecutorTest {
 
     @Test
+    @DisplayName("queryは列の形をSQLDAの型で返し、行を1行ずつ渡す。describeだけなら実行しない")
+    void describesAndReadsQueries() throws SQLException {
+        JdbcDataSource dataSource = dataSource();
+        execute(dataSource, "create table t(id int primary key, code char(3) not null, name varchar(20),"
+                + " amount decimal(7,2), made timestamp(6), at time)");
+        execute(dataSource, "insert into t values (1, 'ABC', 'ALICE', 12.5, timestamp '2026-01-02 03:04:05.6',"
+                + " time '06:07:08'), (2, 'DEF', null, null, null, null)");
+        List<dev.cobolonjava.db2.SqlColumn> columns = new java.util.ArrayList<>();
+        List<List<Object>> rows = new java.util.ArrayList<>();
+        dev.cobolonjava.db2.SqlRowSink sink = new dev.cobolonjava.db2.SqlRowSink() {
+            @Override
+            public void columns(List<dev.cobolonjava.db2.SqlColumn> found) {
+                columns.clear();
+                columns.addAll(found);
+            }
+
+            @Override
+            public void row(List<Object> values) {
+                rows.add(values);
+            }
+        };
+        try (CobolSession session = session(); Db2TaskRuntime task = task(dataSource)) {
+            assertEquals(0, task.query("select * from t where id = ?", true, sink, session).sqlCode());
+            assertEquals(List.of(496, 452, 448, 484, 392, 388),
+                    columns.stream().map(dev.cobolonjava.db2.SqlColumn::sqlType).toList());
+            assertEquals(List.of(false, false, true, true, true, true),
+                    columns.stream().map(dev.cobolonjava.db2.SqlColumn::nullable).toList());
+            assertEquals(7 << 8 | 2, columns.get(3).sqlLength());
+            assertEquals(0, rows.size());
+
+            assertEquals(2, task.query("select * from t order by id", false, sink, session).rowCount());
+            assertEquals(java.util.Arrays.asList(1L, "ABC", "ALICE", new java.math.BigDecimal("12.50"),
+                    "2026-01-02-03.04.05.600000", "06.07.08"), rows.get(0));
+            assertEquals(java.util.Arrays.asList(2L, "DEF", null, null, null, null), rows.get(1));
+
+            task.query("delete from t", true, sink, session);
+            assertEquals(List.of(), columns);
+            assertEquals(2, task.query("delete from t", false, sink, session).rowCount());
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    task.query("select * from nowhere", true, sink, session).sqlCode() != 0);
+            task.complete();
+        }
+    }
+
+    @Test
     @DisplayName("native executorのDMLとSELECTは同じdriver-managed UOWへ参加する")
     void executesStatementsOnNativeUnitOfWork() throws SQLException {
         JdbcDataSource dataSource = dataSource();

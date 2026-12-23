@@ -1,17 +1,22 @@
 package dev.cobolonjava.db2.jdbc;
 
+import dev.cobolonjava.db2.CursorOptions;
 import dev.cobolonjava.db2.CursorHoldStrategy;
 import dev.cobolonjava.db2.Db2ExecutionProfile;
 import dev.cobolonjava.db2.Db2ProfileMismatchException;
 import dev.cobolonjava.db2.ResourceLeaseId;
 import dev.cobolonjava.db2.SqlBindings;
 import dev.cobolonjava.db2.SqlCaFidelityMatrix;
+import dev.cobolonjava.db2.SqlColumn;
+import dev.cobolonjava.db2.SqlConditionException;
 import dev.cobolonjava.db2.SqlDiagnostic;
 import dev.cobolonjava.db2.SqlExecutorPort;
 import dev.cobolonjava.db2.SqlHostVariable;
 import dev.cobolonjava.db2.SqlOperation;
 import dev.cobolonjava.db2.SqlOutcome;
 import dev.cobolonjava.db2.SqlPlan;
+import dev.cobolonjava.db2.SqlRow;
+import dev.cobolonjava.db2.SqlRowSink;
 import dev.cobolonjava.db2.SqlValueCodec;
 import dev.cobolonjava.db2.SqlValueDescriptor;
 import dev.cobolonjava.db2.UnitOfWork;
@@ -65,13 +70,87 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
         DriverManagedJdbcUnitOfWork nativeUnit = requireNativeUnit(unitOfWork);
         requireSupported(plan, bindings);
 
-        return switch (plan.operation()) {
-            case OPEN_CURSOR -> openCursor(plan, bindings, session, nativeUnit);
-            case FETCH_CURSOR -> fetchCursor(plan, bindings, session, nativeUnit);
-            case CLOSE_CURSOR -> closeCursor(plan, session, nativeUnit);
-            case INSERT, UPDATE, DELETE, SELECT_ONE ->
-                    executeStatement(plan, bindings, nativeUnit);
-        };
+        try {
+            return switch (plan.operation()) {
+                case OPEN_CURSOR -> openCursor(plan, bindings, session, nativeUnit);
+                case FETCH_CURSOR -> fetchCursor(plan, bindings, session, nativeUnit);
+                case CLOSE_CURSOR -> closeCursor(plan, session, nativeUnit);
+                case INSERT, UPDATE, DELETE, SELECT_ONE ->
+                        executeStatement(plan, bindings, nativeUnit);
+            };
+        } catch (SqlConditionException condition) {
+            return condition.outcome();
+        }
+    }
+
+    @Override
+    public SqlOutcome query(String sql, boolean describeOnly, SqlRowSink sink,
+                            CobolSession session, UnitOfWork unitOfWork) {
+        Objects.requireNonNull(session, "session").verifyUsable();
+        DriverManagedJdbcUnitOfWork unit = requireNativeUnit(unitOfWork);
+        Connection connection = unit.connection();
+        try {
+            connection.clearWarnings();
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setQueryTimeout(unit.queryTimeoutSeconds());
+                if (describeOnly) {
+                    sink.columns(columnsOf(statement.getMetaData()));
+                    return SqlOutcome.success(-1);
+                }
+                if (!statement.execute()) {
+                    sink.columns(List.of());
+                    return new SqlOutcome(0, "00000", Math.max(0, statement.getLargeUpdateCount()),
+                            warnings(connection, statement, null), false, SqlCaFidelityMatrix.basic(true));
+                }
+                try (ResultSet result = statement.getResultSet()) {
+                    List<SqlColumn> columns = columnsOf(result.getMetaData());
+                    sink.columns(columns);
+                    long rows = 0;
+                    while (result.next()) {
+                        sink.row(rowOf(result, columns));
+                        rows++;
+                    }
+                    return new SqlOutcome(rows == 0 ? 100 : 0, rows == 0 ? "02000" : "00000", rows,
+                            warnings(connection, statement, result), false,
+                            SqlCaFidelityMatrix.derivedSqlCode(true));
+                }
+            }
+        } catch (SQLException failure) {
+            discardOnConnectionFailure(unit, failure);
+            return failureOutcome(failure);
+        }
+    }
+
+    private static List<SqlColumn> columnsOf(java.sql.ResultSetMetaData data) throws SQLException {
+        List<SqlColumn> columns = new ArrayList<>();
+        // 結果を返さない文は、列の情報を持たない
+        for (int i = 1; data != null && i <= data.getColumnCount(); i++) {
+            columns.add(SqlColumn.ofJdbc(data.getColumnLabel(i), data.getColumnType(i), data.getPrecision(i),
+                    data.getScale(i), data.isNullable(i) != java.sql.ResultSetMetaData.columnNoNulls));
+        }
+        return columns;
+    }
+
+    private static List<Object> rowOf(ResultSet result, List<SqlColumn> columns) throws SQLException {
+        List<Object> row = new ArrayList<>();
+        for (int i = 1; i <= columns.size(); i++) {
+            SqlColumn column = columns.get(i - 1);
+            Object value;
+            if (column.isInteger()) {
+                value = result.getLong(i);
+            } else if (column.sqlType() == SqlColumn.DECIMAL) {
+                value = result.getBigDecimal(i);
+            } else if (column.sqlType() == SqlColumn.FLOAT) {
+                value = result.getDouble(i);
+            } else if (column.isBinary()) {
+                value = result.getBytes(i);
+            } else {
+                String text = result.getString(i);
+                value = text == null ? null : column.datetimeText(text);
+            }
+            row.add(result.wasNull() ? null : value);
+        }
+        return row;
     }
 
     private SqlOutcome executeStatement(
@@ -111,10 +190,9 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
         }
         if (plan.operation() == SqlOperation.OPEN_CURSOR) {
             if (plan.cursorOptions().scrollable() || plan.cursorOptions().sensitive()
-                    || plan.cursorOptions().forUpdate()
                     || plan.cursorOptions().returnsLobLocator()) {
                 throw new UnsupportedOperationException(
-                        "scrollable, sensitive, updateable, and LOB locator cursors are not implemented");
+                        "scrollable, sensitive and LOB locator cursors are not implemented");
             }
             if (plan.cursorOptions().withHold()
                     && plan.cursorOptions().holdStrategy()
@@ -153,8 +231,10 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
                     ? ResultSet.HOLD_CURSORS_OVER_COMMIT
                     : ResultSet.CLOSE_CURSORS_AT_COMMIT;
             statement = connection.prepareStatement(plan.normalizedSql(),
-                    ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY, holdability);
+                    ResultSet.TYPE_FORWARD_ONLY, plan.cursorOptions().forUpdate()
+                            ? ResultSet.CONCUR_UPDATABLE : ResultSet.CONCUR_READ_ONLY, holdability);
             statement.setQueryTimeout(unit.queryTimeoutSeconds());
+            nameCursor(statement, plan);
             bindInputs(statement, bindings);
             result = statement.executeQuery();
             List<SqlDiagnostic> diagnostics = warnings(connection, statement, result);
@@ -190,23 +270,9 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
                         SqlCaFidelityMatrix.derivedSqlCode(true));
             }
             int columns = cursor.result.getMetaData().getColumnCount();
-            if (columns != outputs.size()) {
-                throw new IllegalArgumentException(
-                        "FETCH output count is " + outputs.size()
-                                + ", result column count is " + columns);
-            }
-            List<SqlValueCodec.EncodedOutput> encoded = new ArrayList<>(columns);
-            for (int column = 1; column <= columns; column++) {
-                SqlHostVariable output = outputs.get(column - 1);
-                encoded.add(codec.encodeOutput(output,
-                        readColumn(cursor.result, column, output.descriptor())));
-            }
-            for (int index = 0; index < outputs.size(); index++) {
-                codec.applyOutput(outputs.get(index), encoded.get(index));
-            }
-            return new SqlOutcome(0, "00000", 1,
-                    warnings(cursor.connection, cursor.statement, cursor.result), false,
-                    SqlCaFidelityMatrix.basic(true));
+            SqlRow row = SqlRow.read(codec, outputs, columns,
+                    (column, descriptor) -> readColumn(cursor.result, column, descriptor));
+            return row.store(warnings(cursor.connection, cursor.statement, cursor.result));
         } catch (SQLException failure) {
             discardOnConnectionFailure(unit, failure);
             return failureOutcome(failure);
@@ -250,6 +316,15 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
         }
     }
 
+    /** {@code WHERE CURRENT OF} で指せるように、cursor の名前をドライバーへ告げる。 */
+    private static void nameCursor(PreparedStatement statement, SqlPlan plan) throws SQLException {
+        try {
+            statement.setCursorName(CursorOptions.databaseName(plan.cursorOptions().cursorName()));
+        } catch (java.sql.SQLFeatureNotSupportedException unnamed) {
+            // 名前を持てないドライバーでは、位置づけの更新がデータベースの誤りになる
+        }
+    }
+
     private void bindInputs(PreparedStatement statement, SqlBindings bindings)
             throws SQLException {
         int parameter = 1;
@@ -262,6 +337,8 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
                 statement.setNull(parameter++, jdbcType(variable.descriptor()));
             } else if (value instanceof String text) {
                 statement.setString(parameter++, text);
+            } else if (value instanceof Double number) {
+                statement.setDouble(parameter++, number);
             } else if (value instanceof BigDecimal decimal) {
                 statement.setBigDecimal(parameter++, decimal);
             } else {
@@ -273,6 +350,10 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
     private static int jdbcType(SqlValueDescriptor descriptor) {
         return switch (descriptor) {
             case SqlValueDescriptor.FixedCharacter ignored -> Types.CHAR;
+            case SqlValueDescriptor.VariableCharacter ignored -> Types.VARCHAR;
+            case SqlValueDescriptor.NationalCharacter ignored -> Types.CHAR;
+            case SqlValueDescriptor.GraphicCharacter ignored -> Types.CHAR;
+            case SqlValueDescriptor.FloatingPoint ignored -> Types.DOUBLE;
             case SqlValueDescriptor.PackedDecimal ignored -> Types.DECIMAL;
             case SqlValueDescriptor.ZonedDecimal ignored -> Types.DECIMAL;
             case SqlValueDescriptor.BinaryInteger ignored -> Types.BIGINT;
@@ -299,40 +380,23 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
             List<SqlHostVariable> outputs = bindings.values().stream()
                     .filter(value -> value.mode().isOutput()).toList();
             int columns = result.getMetaData().getColumnCount();
-            if (columns != outputs.size()) {
-                throw new IllegalArgumentException(
-                        "SELECT output count is " + outputs.size()
-                                + ", result column count is " + columns);
-            }
-            List<SqlValueCodec.EncodedOutput> encoded = new ArrayList<>(columns);
-            for (int column = 1; column <= columns; column++) {
-                SqlHostVariable output = outputs.get(column - 1);
-                encoded.add(codec.encodeOutput(output,
-                        readColumn(result, column, output.descriptor())));
-            }
+            SqlRow row = SqlRow.read(codec, outputs, columns,
+                    (column, descriptor) -> readColumn(result, column, descriptor));
             if (result.next()) {
                 return new SqlOutcome(-811, "21000", -1,
                         List.of(new SqlDiagnostic(-811, "21000", "FETCH",
                                 "DERIVED-CARDINALITY-MORE-THAN-ONE")), false,
                         SqlCaFidelityMatrix.derivedSqlCode(false));
             }
-            for (int index = 0; index < outputs.size(); index++) {
-                codec.applyOutput(outputs.get(index), encoded.get(index));
-            }
-            return new SqlOutcome(0, "00000", 1,
-                    warnings(connection, statement, result), false,
-                    SqlCaFidelityMatrix.basic(true));
+            return row.store(warnings(connection, statement, result));
         }
     }
 
     private static Object readColumn(
             ResultSet result, int column, SqlValueDescriptor descriptor) throws SQLException {
-        Object value = switch (descriptor) {
-            case SqlValueDescriptor.FixedCharacter ignored -> result.getString(column);
-            case SqlValueDescriptor.PackedDecimal ignored -> result.getBigDecimal(column);
-            case SqlValueDescriptor.ZonedDecimal ignored -> result.getBigDecimal(column);
-            case SqlValueDescriptor.BinaryInteger ignored -> result.getBigDecimal(column);
-        };
+        Object value = descriptor.isCharacter() ? result.getString(column)
+                : descriptor instanceof SqlValueDescriptor.FloatingPoint
+                        ? (Object) result.getDouble(column) : result.getBigDecimal(column);
         return result.wasNull() ? null : value;
     }
 
@@ -393,7 +457,7 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
     private synchronized void requireCursorAbsent(CobolSession session, String name) {
         Map<String, NativeCursor> sessionCursors = cursors.get(session);
         if (sessionCursors != null && sessionCursors.containsKey(name)) {
-            throw new IllegalStateException("cursor is already open: " + name);
+            throw new SqlConditionException(-502, "24502", "cursor is already open: " + name);
         }
     }
 
@@ -411,7 +475,7 @@ public final class DriverManagedSqlExecutor implements SqlExecutorPort {
         Map<String, NativeCursor> sessionCursors = cursors.get(session);
         NativeCursor cursor = sessionCursors == null ? null : sessionCursors.get(name);
         if (cursor == null) {
-            throw new IllegalStateException("cursor is not open: " + name);
+            throw new SqlConditionException(-501, "24501", "cursor is not open: " + name);
         }
         ResourceLeaseId leaseId = unit.resourceLeaseId();
         if (!cursor.leaseId.equals(leaseId) || cursor.connection != unit.connection()) {

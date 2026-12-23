@@ -200,6 +200,11 @@ public final class ProgramContext {
         enterFrame(name, storage, map, program, true);
     }
 
+    /** 名前のプログラムが、呼ばれてまだ戻っていないか。 */
+    public boolean isActive(String name) {
+        return active.stream().anyMatch(entry -> entry.name().equals(name));
+    }
+
     private void enterFrame(String name, Storage storage, StorageMap map, CobolProgram program,
                             boolean called) {
         flushExternals();
@@ -240,6 +245,11 @@ public final class ProgramContext {
             throw new IllegalStateException("no active COBOL program invocation");
         }
         return token;
+    }
+
+    /** 積まれているプログラム入口の token。いちばん新しいものが先頭である。 */
+    public List<Object> invocationTokens() {
+        return List.copyOf(externalFrames);
     }
 
     /** 現在のresolverでprogramを起動せず解決可能性だけを確認する。 */

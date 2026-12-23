@@ -2,6 +2,7 @@ package dev.cobolonjava.runtime.le;
 
 import dev.cobolonjava.runtime.codepage.CodePage;
 import dev.cobolonjava.runtime.decimal.Decimal;
+import dev.cobolonjava.runtime.interop.JavaCallContext;
 import dev.cobolonjava.runtime.interop.ProgramCatalog;
 import dev.cobolonjava.runtime.program.Ops;
 import dev.cobolonjava.runtime.storage.DataView;
@@ -64,7 +65,14 @@ public final class LanguageEnvironmentServices {
                 .javaProgram("CEESECS", () -> (context, arguments) ->
                         ceesecs(context.codePage(), arguments))
                 .javaProgram("CEENCOD", () -> (context, arguments) -> ceencod(arguments))
-                .javaProgram("CEEDCOD", () -> (context, arguments) -> ceedcod(arguments));
+                .javaProgram("CEEDCOD", () -> (context, arguments) -> ceedcod(arguments))
+                .javaProgram("CEEGMT", () -> (context, arguments) ->
+                        ceegmt(context.codePage(), context.clock(), arguments))
+                .javaProgram("CEE3ABD", () -> (context, arguments) -> cee3abd(arguments))
+                .javaProgram("CEEHDLR", () -> LanguageEnvironmentServices::ceehdlr)
+                .javaProgram("CEEHDLU", () -> LanguageEnvironmentServices::ceehdlu)
+                .javaProgram("CEESGL", () -> LanguageEnvironmentServices::ceesgl)
+                .javaProgram("CEEGQDT", () -> LanguageEnvironmentServices::ceegqdt);
     }
 
     /**
@@ -259,6 +267,160 @@ public final class LanguageEnvironmentServices {
         arguments.get(7).setBytes(java.util.Arrays.copyOfRange(token, 8, 12));
         requireLength(arguments.get(8), TOKEN_LENGTH, "CEEDCOD fc")
                 .setBytes(new byte[TOKEN_LENGTH]);
+    }
+
+    /**
+     * CEEGMT (output_GMT_Lilian, output_GMT_seconds, fc)。CEELOCT と同じ数え方を、協定世界時で返す。
+     */
+    static void ceegmt(CodePage codePage, Clock clock, List<DataView> arguments) {
+        requireArguments(arguments, 3, "CEEGMT");
+        DataView lilianArea = requireLength(arguments.get(0), Integer.BYTES, "CEEGMT output_GMT_Lilian");
+        DataView secondsArea = requireLength(arguments.get(1), Long.BYTES, "CEEGMT output_GMT_seconds");
+        DataView fc = requireLength(arguments.get(2), TOKEN_LENGTH, "CEEGMT fc");
+        LocalDateTime now = LocalDateTime.ofInstant(Objects.requireNonNull(clock, "clock").instant(),
+                java.time.ZoneOffset.UTC);
+        long lilian = now.toLocalDate().toEpochDay() - LILIAN_ORIGIN;
+        lilianArea.setBytes(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt((int) lilian).array());
+        BigDecimal seconds = BigDecimal.valueOf(lilian * 86_400L + now.toLocalTime().toSecondOfDay())
+                .add(BigDecimal.valueOf(now.getNano() / 1_000_000, 3));
+        Ops.storeFloat(Decimal.parse(seconds.toPlainString()), secondsArea.storage(), secondsArea.offset(),
+                Long.BYTES);
+        token(codePage, fc, CEE000);
+    }
+
+    /**
+     * CEE3ABD (abcode, timing)。実行単位を利用者の異常終了コードで打ち切る。
+     *
+     * <p>timing は後始末とダンプの選び方で、ここではどれも同じに扱う。閉じていないファイルは
+     * 異常終了の共通の道が閉じる。
+     */
+    static void cee3abd(List<DataView> arguments) {
+        if (arguments.isEmpty() || arguments.get(0) == null) {
+            throw new IllegalArgumentException("CEE3ABD requires the abend code");
+        }
+        int code = java.nio.ByteBuffer.wrap(requireLength(arguments.get(0), Integer.BYTES, "CEE3ABD abcode")
+                .toByteArray()).getInt();
+        throw new dev.cobolonjava.runtime.abend.Abend(
+                dev.cobolonjava.runtime.abend.AbendCode.user(code), "CEE3ABD");
+    }
+
+    /** 条件トークンの形として正しいか。Zeus の {@code valid_token} と同じ規則である。 */
+    static boolean validToken(byte[] token) {
+        int kind = (token[4] >> 6) & 3;
+        return java.util.Arrays.equals(token, new byte[TOKEN_LENGTH])
+                || ((kind == 1 || kind == 2) && ((token[4] >> 3) & 7) <= 4 && (token[4] & 6) == 0);
+    }
+
+    /** 入口の番号。PROCEDURE-POINTER の 8 byte でも FUNCTION-POINTER の 4 byte でも、頭の 4 byte である。 */
+    private static int entry(DataView pointer, String service) {
+        if (pointer.length() != 4 && pointer.length() != 8) {
+            throw new IllegalArgumentException(service + " routine must be a 4 or 8 byte entry pointer: "
+                    + pointer.length());
+        }
+        return java.nio.ByteBuffer.wrap(pointer.toByteArray()).getInt();
+    }
+
+    private static DataView optional(List<DataView> arguments, int index) {
+        return index < arguments.size() ? arguments.get(index) : null;
+    }
+
+    /**
+     * CEEHDLR (routine, token, fc)。呼んだプログラムの呼出しに、条件処理プログラムを登録する。
+     *
+     * <p>同じ入口を登録し直せば置き換えて CEE080 (256) を返す。呼べる入口でなければ CEE081 (257)。
+     */
+    static void ceehdlr(JavaCallContext context, List<DataView> arguments) {
+        if (optional(arguments, 0) == null || optional(arguments, 1) == null) {
+            throw new IllegalArgumentException("CEEHDLR requires the routine and the token");
+        }
+        int entry = entry(arguments.get(0), "CEEHDLR");
+        byte[] token = requireLength(arguments.get(1), Integer.BYTES, "CEEHDLR token").toByteArray();
+        DataView fc = optional(arguments, 2);
+        if (!context.isEntry(entry)) {
+            unhandled(context.codePage(), fc, new Feedback("CEE081", 3, 257), "CEEHDLR");
+            return;
+        }
+        boolean fresh = ConditionHandlers.of(context).register(context, entry, token);
+        informational(context.codePage(), fc, fresh ? CEE000 : new Feedback("CEE080", 1, 256), "CEEHDLR");
+    }
+
+    /** CEEHDLU (routine, fc)。登録を外す。登録が無ければ CEE07S (252)。 */
+    static void ceehdlu(JavaCallContext context, List<DataView> arguments) {
+        if (optional(arguments, 0) == null) {
+            throw new IllegalArgumentException("CEEHDLU requires the routine");
+        }
+        boolean removed = ConditionHandlers.of(context)
+                .unregister(context, entry(arguments.get(0), "CEEHDLU"));
+        informational(context.codePage(), optional(arguments, 1),
+                removed ? CEE000 : new Feedback("CEE07S", 1, 252), "CEEHDLU");
+    }
+
+    /** severity 1 までの結果を fc へ置く。fc が無ければ、続けてよいので何もしない。 */
+    private static void informational(CodePage codePage, DataView fc, Feedback feedback, String service) {
+        if (fc != null) {
+            token(codePage, requireLength(fc, TOKEN_LENGTH, service + " fc"), feedback);
+        }
+    }
+
+    /**
+     * CEESGL (cond_rep, q_data_token, fc)。条件を、登録した条件処理プログラムへ知らせる。
+     *
+     * <p>誰も引き取らず、fc を渡していれば条件そのものを返す。渡していなければ severity 2 以上を U4038 で打ち切る。
+     */
+    static void ceesgl(JavaCallContext context, List<DataView> arguments) {
+        if (optional(arguments, 0) == null) {
+            throw new IllegalArgumentException("CEESGL requires the condition token");
+        }
+        byte[] token = requireLength(arguments.get(0), TOKEN_LENGTH, "CEESGL cond_rep").toByteArray();
+        DataView qdata = optional(arguments, 1);
+        DataView fc = optional(arguments, 2);
+        if (fc != null) {
+            requireLength(fc, TOKEN_LENGTH, "CEESGL fc");
+        }
+        if (!validToken(token)) {
+            unhandled(context.codePage(), fc, new Feedback("CEE036", 3, 102), "CEESGL");
+            return;
+        }
+        ConditionHandlers handlers = ConditionHandlers.of(context);
+        byte[] instance = handlers.instance(token, qdata == null ? null
+                : requireLength(qdata, Integer.BYTES, "CEESGL q_data_token").toByteArray());
+        if (instance == null) {
+            unhandled(context.codePage(), fc, new Feedback("CEE0EE", 3, 462), "CEESGL");
+            return;
+        }
+        handlers.signal(context, instance, fc);
+    }
+
+    /**
+     * CEEGQDT (cond_rep, q_data_token, fc)。{@code CEESGL} が条件に付けた q_data を取り出す。
+     *
+     * <p>付いていなければ、i_s_info が 0 なら CEE0EG (464)、0 でなければ CEE0EE (462) を返す。
+     */
+    static void ceegqdt(JavaCallContext context, List<DataView> arguments) {
+        if (optional(arguments, 0) == null || optional(arguments, 1) == null) {
+            throw new IllegalArgumentException("CEEGQDT requires the condition token and the q_data area");
+        }
+        byte[] token = requireLength(arguments.get(0), TOKEN_LENGTH, "CEEGQDT cond_rep").toByteArray();
+        byte[] qdata = ConditionHandlers.of(context).qdata(token);
+        DataView fc = optional(arguments, 2);
+        if (qdata != null) {
+            requireLength(arguments.get(1), Integer.BYTES, "CEEGQDT q_data_token").setBytes(qdata);
+            informational(context.codePage(), fc, CEE000, "CEEGQDT");
+            return;
+        }
+        boolean none = java.nio.ByteBuffer.wrap(token, 8, 4).getInt() == 0;
+        unhandled(context.codePage(), fc,
+                none ? new Feedback("CEE0EG", 3, 464) : new Feedback("CEE0EE", 3, 462), "CEEGQDT");
+    }
+
+    /** 失敗を fc へ置く。fc を渡していなければ、LE は U4038 で打ち切る。 */
+    private static void unhandled(CodePage codePage, DataView fc, Feedback feedback, String service) {
+        if (fc == null) {
+            throw new dev.cobolonjava.runtime.abend.Abend(
+                    dev.cobolonjava.runtime.abend.AbendCode.U4038,
+                    service + " failed with " + feedback.symbol() + " and no feedback code was passed");
+        }
+        token(codePage, requireLength(fc, TOKEN_LENGTH, service + " fc"), feedback);
     }
 
     private static int half(DataView area) {

@@ -44,6 +44,10 @@ public record SqlHostVariable(
     private static int expectedLength(SqlValueDescriptor descriptor, int actual) {
         return switch (descriptor) {
             case SqlValueDescriptor.FixedCharacter ignored -> actual;
+            case SqlValueDescriptor.VariableCharacter ignored -> Math.max(actual, 3);
+            case SqlValueDescriptor.NationalCharacter ignored -> actual + actual % 2;
+            case SqlValueDescriptor.GraphicCharacter ignored -> actual + actual % 2;
+            case SqlValueDescriptor.FloatingPoint ignored -> actual == 4 ? 4 : 8;
             case SqlValueDescriptor.PackedDecimal packed ->
                     PackedDecimal.byteLength(packed.digits());
             case SqlValueDescriptor.ZonedDecimal zoned ->

@@ -19,6 +19,8 @@ import dev.cobolonjava.runtime.file.OpenMode;
 import dev.cobolonjava.runtime.file.Organization;
 import dev.cobolonjava.runtime.file.RecordFormat;
 import dev.cobolonjava.runtime.file.RelativeDataSet;
+import dev.cobolonjava.runtime.hfp.HexFloat;
+import dev.cobolonjava.runtime.hfp.HexFloatArithmetic;
 import dev.cobolonjava.runtime.item.NumericItem;
 import dev.cobolonjava.runtime.picture.Picture;
 import dev.cobolonjava.runtime.procedure.ProcedureBoundary;
@@ -127,6 +129,9 @@ public final class Ops {
                                             CodePage codePage) {
         byte[] raw = storage.view(offset, source.byteLength()).toByteArray();
         SignPosition sign = source.signPosition();
+        if (source.usage() != dev.cobolonjava.runtime.item.Usage.DISPLAY) {
+            return computationalDigits(source, raw, codePage);
+        }
         if (!sign.isSigned()) {
             return raw;
         }
@@ -143,6 +148,59 @@ public final class Ops {
         byte[] out = raw.clone();
         out[at] = (byte) ((codePage.zoneNibble() << 4) | (out[at] & 0x0F));
         return out;
+    }
+
+    /**
+     * 2 進と詰め 10 進の項目を、同じ桁数の符号なし {@code DISPLAY} 項目へ移した像。
+     *
+     * <p>詰め 10 進は {@code UNPK} と同じくニブルにゾーンを付けるだけで、数字かどうかは確かめない。
+     */
+    private static byte[] computationalDigits(NumericItem source, byte[] raw, CodePage codePage) {
+        int digits = source.picture().digits();
+        byte[] out = new byte[digits];
+        int zone = codePage.zoneNibble() << 4;
+        switch (source.usage()) {
+            case COMP_3 -> {
+                // 右端のニブルは符号である
+                int first = raw.length * 2 - 1 - digits;
+                for (int i = 0; i < digits; i++) {
+                    int b = raw[(first + i) / 2];
+                    out[i] = (byte) (zone | ((first + i) % 2 == 0 ? (b >> 4) & 0x0F : b & 0x0F));
+                }
+            }
+            case NATIONAL -> {
+                String text = source.decode(raw).toBigDecimal()
+                        .setScale(source.picture().scale()).unscaledValue().abs().toString();
+                return codePage.encode("0".repeat(Math.max(0, digits - text.length())) + text);
+            }
+            default -> {
+                java.math.BigInteger value = source.signPosition().isSigned()
+                        ? new java.math.BigInteger(raw).abs() : new java.math.BigInteger(1, raw);
+                for (int i = digits - 1; i >= 0; i--) {
+                    java.math.BigInteger[] split = value.divideAndRemainder(java.math.BigInteger.TEN);
+                    out[i] = (byte) (zone | split[1].intValue());
+                    value = split[0];
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 詰め 10 進の項目を表示する形。数字でないデータは止まらずに、入っているニブルのまま出す。
+     *
+     * @param separate {@code DISPSIGN(SEP)} の符号つきの項目か
+     */
+    public static byte[] displayPacked(NumericItem source, Storage storage, int offset, NumericItem shape,
+                                       boolean separate) {
+        Decimal value;
+        try {
+            value = readNumeric(source, storage, offset);
+        } catch (dev.cobolonjava.runtime.decimal.DataException notDecimal) {
+            return computationalDigits(source, storage.view(offset, source.byteLength()).toByteArray(),
+                    source.codePage());
+        }
+        return separate ? displaySeparate(value, shape) : displayForm(value, shape);
     }
 
     /** 数値項目の読み出し。 */
@@ -236,7 +294,96 @@ public final class Ops {
      * 同じ桁数・同じ小数部の {@code DISPLAY} 項目として符号化し直す。
      */
     public static byte[] displayForm(Decimal value, NumericItem shape) {
-        return shape.encode(value);
+        // 2 進と詰め 10 進は、負のときだけ下の桁に重ね符号が付く (Language Reference
+        // "DISPLAY statement"、Programming Guide "DISPSIGN")。正の値に C のゾーンは出ない
+        return value.signum() < 0 ? shape.encode(value)
+                : shape.withSignPosition(dev.cobolonjava.runtime.data.SignPosition.UNSIGNED).encode(value);
+    }
+
+    /** {@code DISPSIGN(SEP)} の表示。符号つきの項目は、必ず先頭に {@code +} か {@code -} を置く。 */
+    public static byte[] displaySeparate(Decimal value, NumericItem shape) {
+        return shape.withSignPosition(dev.cobolonjava.runtime.data.SignPosition.LEADING_SEPARATE)
+                .encode(value);
+    }
+
+    /**
+     * 浮動小数点の項目を表示する形。{@code COMP-1} は {@code PIC -.9(8)E-99}、{@code COMP-2} は
+     * {@code PIC -.9(17)E-99} の外部浮動小数点である (Language Reference "DISPLAY statement")。
+     */
+    public static byte[] displayFloat(Decimal value, int length, CodePage codePage) {
+        String template = "-." + "9".repeat(length == 4 ? 8 : 17) + "E-99";
+        return codePage.encode(dev.cobolonjava.runtime.picture.ExternalFloating.format(
+                value.toBigDecimal(), template));
+    }
+
+    /** 数値を返す関数の値を表示する形。桁数の決まった関数は頭を 0 で埋め、ほかは余分な 0 を出さない。 */
+    public static byte[] displayFunction(Decimal value, int digits, CodePage codePage) {
+        java.math.BigDecimal plain = value.toBigDecimal().stripTrailingZeros();
+        String text = (plain.signum() == 0 ? java.math.BigDecimal.ZERO : plain).toPlainString();
+        return codePage.encode("0".repeat(Math.max(0, digits - text.length())) + text);
+    }
+
+    // ---- 浮動小数点の算術 ----
+
+    /**
+     * 浮動小数点で評価する文の 2 項演算。被演算子を長形式へ直し、命令の手順で計算する
+     * (Programming Guide "Fixed-point contrasted with floating-point arithmetic")。
+     *
+     * @param operator {@code + - * / ^} のどれか
+     */
+    public static Decimal floatOperate(Decimal left, Decimal right, int operator) {
+        try {
+            byte[] a = HexFloat.encodeLong(left.toBigDecimal());
+            byte[] b = HexFloat.encodeLong(right.toBigDecimal());
+            byte[] result = switch (operator) {
+                case '+' -> HexFloatArithmetic.addLong(a, b);
+                case '-' -> HexFloatArithmetic.subtractLong(a, b);
+                case '*' -> HexFloatArithmetic.multiplyLong(a, b);
+                case '/' -> HexFloatArithmetic.divideLong(a, b);
+                case '^' -> HexFloat.encodeLong(floatPower(left, right));
+                default -> throw new IllegalArgumentException("operator " + (char) operator);
+            };
+            return Decimal.parse(HexFloat.decodeLong(result).stripTrailingZeros().toPlainString());
+        } catch (ArithmeticException overflow) {
+            if (operator == '/' && right.isZero()) {
+                throw new dev.cobolonjava.runtime.decimal.DecimalDivideException("floating-point division by zero");
+            }
+            throw overflow;
+        }
+    }
+
+    /** 整数乗は正確に、ほかは倍精度で求める。長形式の桁を残すため、15 桁へは丸めない。 */
+    private static java.math.BigDecimal floatPower(Decimal base, Decimal exponent) {
+        java.math.BigDecimal times = exponent.toBigDecimal().stripTrailingZeros();
+        if (times.scale() <= 0 || base.toBigDecimal().signum() <= 0) {
+            return power(base, exponent).toBigDecimal();
+        }
+        double result = Math.pow(base.toBigDecimal().doubleValue(), times.doubleValue());
+        if (!Double.isFinite(result)) {
+            throw new ArithmeticException("the result of exponentiation is not a number");
+        }
+        return new java.math.BigDecimal(result);
+    }
+
+    /** 浮動小数点の受取項目が持てる値へ寄せる。比べるときに、両辺を長形式でそろえるために使う。 */
+    public static int compareFloat(Decimal left, Decimal right) {
+        return floatLong(left).compareTo(floatLong(right));
+    }
+
+    private static java.math.BigDecimal floatLong(Decimal value) {
+        return HexFloat.decodeLong(HexFloat.encodeLong(value.toBigDecimal()));
+    }
+
+    /** {@code ON SIZE ERROR} つきの浮動小数点の格納。指数があふれれば項目を変えずに真を返す。 */
+    public static boolean storeFloatChecked(Decimal value, Storage storage, int offset, int length) {
+        byte[] encoded;
+        try {
+            encoded = floating(length).encode(value.toBigDecimal());
+        } catch (ArithmeticException overflow) {
+            return true;
+        }
+        storage.view(offset, length).setBytes(encoded);
+        return false;
     }
 
     // ---- STRING / UNSTRING ----
@@ -1997,6 +2144,14 @@ public final class Ops {
         if (AddressSpace.of(context).free(dataPointer(pointer, offset))) {
             field.fill((byte) 0);
         }
+    }
+
+    /** {@code SET ptr UP BY / DOWN BY n}。 */
+    public static void stepPointer(Storage storage, int offset, Decimal amount, int down) {
+        int bytes = toInt(amount);
+        int address = dataPointer(storage, offset);
+        storage.view(offset, 4).setBytes(java.nio.ByteBuffer.allocate(4)
+                .putInt(down != 0 ? address - bytes : address + bytes).array());
     }
 
     public static int dataPointer(Storage storage, int offset) {

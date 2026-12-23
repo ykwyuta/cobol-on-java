@@ -34,6 +34,11 @@ public record CursorOptions(
         }
     }
 
+    /** データベースへ告げる名前。COBOL の名前のハイフンは SQL の名前に書けないので下線にする。 */
+    public static String databaseName(String cursorName) {
+        return cursorName.replace('-', '_').toUpperCase(java.util.Locale.ROOT);
+    }
+
     public static CursorOptions none() {
         return NONE;
     }

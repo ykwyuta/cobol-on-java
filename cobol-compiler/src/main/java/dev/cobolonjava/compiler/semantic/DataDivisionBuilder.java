@@ -1071,6 +1071,12 @@ public final class DataDivisionBuilder {
                 for (String report : reportNamesOf(fd)) {
                     files.put(report, file);
                 }
+                for (CobolParser.FileDescriptionClauseContext clause : fd.fileDescriptionClause()) {
+                    if (clause.RECORD() != null && clause.LABEL() == null && !clause.NUMBER().isEmpty()) {
+                        reportRecordLengths.put(file, Integer.parseInt(
+                                clause.NUMBER(clause.NUMBER().size() - 1).getText()));
+                    }
+                }
             }
         }
         return files;
@@ -1089,6 +1095,9 @@ public final class DataDivisionBuilder {
         return names;
     }
 
+    /** 報告書のファイルの {@code RECORD CONTAINS} に書いた長さ。 */
+    private final Map<String, Integer> reportRecordLengths = new LinkedHashMap<>();
+
     private void addReport(CobolParser.ReportDescriptionEntryContext rd,
                            Map<String, String> fileOfReport) {
         Origin origin = originOf(rd);
@@ -1098,13 +1107,9 @@ public final class DataDivisionBuilder {
             report(origin, "report " + name + " is not named in any FD REPORT clause");
             return;
         }
-        for (CobolParser.ReportDescriptionClauseContext clause : rd.reportDescriptionClause()) {
-            if (clause.CONTROL() != null || clause.CONTROLS() != null) {
-                // 制御の切れ目で小計を出す仕組みは、まだ書けない。
-                // 近いものを黙って出すより断るほうがよい
-                report(origin, "a report with CONTROL breaks is not supported yet: " + name);
-                return;
-            }
+        List<ReportDescription.Control> controls = controlsOf(rd, name, origin);
+        if (controls == null) {
+            return;
         }
         ReportDescription.PageShape page = pageShapeOf(rd, origin);
         if (page == null) {
@@ -1112,7 +1117,8 @@ public final class DataDivisionBuilder {
         }
         List<ReportGroup> groups = new ArrayList<>();
         List<PlannedLine> planned = new ArrayList<>();
-        if (!collectGroups(rd, name, groups, planned, origin)) {
+        List<PlannedSum> plannedSums = new ArrayList<>();
+        if (!collectGroups(rd, name, controls, groups, planned, plannedSums, origin)) {
             return;
         }
         int width = reportWidth(planned, file);
@@ -1120,7 +1126,119 @@ public final class DataDivisionBuilder {
             addLineRecord(line, width, file, origin);
         }
         reports.add(new ReportDescription(name, file, page, groups,
-                addReportRegisters(name, origin), origin));
+                addReportRegisters(name, origin), controls, sumsOf(plannedSums, groups), origin));
+    }
+
+    /**
+     * {@code CONTROL} 句。書いた順が大きい切れ目の順である。
+     *
+     * <p>直前の値を覚える置き場は、比べ方を項目と同じにするため、数字項目なら同じ PICTURE で作る。
+     *
+     * @return 組み立てられなければ {@code null}
+     */
+    private List<ReportDescription.Control> controlsOf(CobolParser.ReportDescriptionEntryContext rd,
+                                                       String report, Origin origin) {
+        List<ReportDescription.Control> controls = new ArrayList<>();
+        for (CobolParser.ReportDescriptionClauseContext clause : rd.reportDescriptionClause()) {
+            if (clause.CONTROL() == null && clause.CONTROLS() == null) {
+                continue;
+            }
+            if (clause.FINAL() != null) {
+                controls.add(new ReportDescription.Control(null, null, null));
+            }
+            for (CobolParser.IdentifierContext written : clause.identifier()) {
+                DataItem item = declared(written);
+                if (item == null) {
+                    report(origin, "the CONTROL item is not declared once in the data division: "
+                            + written.getText());
+                    return null;
+                }
+                controls.add(new ReportDescription.Control(written,
+                        controlSlot("RW-CS$" + report + "$" + controls.size(), item, origin),
+                        controlSlot("RW-CN$" + report + "$" + controls.size(), item, origin)));
+            }
+        }
+        return controls;
+    }
+
+    /** 制御項目の値を退ける置き場。英数字と集団は規格の上限の 256 字で持つ。 */
+    private DataItem controlSlot(String name, DataItem item, Origin origin) {
+        DataItem slot = new DataItem(INDEPENDENT_LEVEL, name, origin);
+        if (item.picture() != null && item.picture().category() == Picture.Category.NUMERIC) {
+            slot.setPicture(item.picture());
+            slot.setUsage(item.usage());
+        } else {
+            slot.setPicture(PictureParser.parse("X(256)"));
+        }
+        records.add(slot);
+        return slot;
+    }
+
+    /** ここまでに書かれた項目を名前と修飾で引く。1 つに決まらなければ {@code null}。 */
+    private DataItem declared(CobolParser.IdentifierContext written) {
+        List<String> names = written.qualifiedDataName().dataName().stream()
+                .map(name -> name.getText().toUpperCase(Locale.ROOT)).toList();
+        List<DataItem> found = new ArrayList<>();
+        for (DataItem record : records) {
+            collectDeclared(record, names, found);
+        }
+        return found.size() == 1 ? found.get(0) : null;
+    }
+
+    private static void collectDeclared(DataItem item, List<String> names, List<DataItem> found) {
+        if (names.get(0).equals(item.name())) {
+            int matched = 1;
+            for (DataItem at = item.parent(); at != null && matched < names.size(); at = at.parent()) {
+                if (names.get(matched).equals(at.name())) {
+                    matched++;
+                }
+            }
+            if (matched == names.size()) {
+                found.add(item);
+            }
+        }
+        for (DataItem child : item.children()) {
+            collectDeclared(child, names, found);
+        }
+    }
+
+    /** 集団を集め終えてから組み立てる合計。足すものがほかの合計かどうかは、全部そろうまで決まらない。 */
+    private record PlannedSum(String name, DataItem counter, int group,
+                              List<CobolParser.IdentifierContext> operands, List<String> upon,
+                              int reset) {
+    }
+
+    private static List<ReportDescription.Sum> sumsOf(List<PlannedSum> planned,
+                                                      List<ReportGroup> groups) {
+        List<ReportDescription.Sum> sums = new ArrayList<>();
+        for (PlannedSum sum : planned) {
+            List<ReportDescription.SumOperand> operands = new ArrayList<>();
+            for (CobolParser.IdentifierContext operand : sum.operands()) {
+                String name = operand.qualifiedDataName().dataName(0).getText().toUpperCase(Locale.ROOT);
+                int counter = -1;
+                for (int i = 0; i < planned.size() && counter < 0; i++) {
+                    if (name.equals(planned.get(i).name())) {
+                        counter = i;
+                    }
+                }
+                operands.add(new ReportDescription.SumOperand(counter < 0 ? operand : null, counter));
+            }
+            sums.add(new ReportDescription.Sum(sum.counter(), sum.group(), operands, sum.upon(),
+                    sum.reset() >= 0 ? sum.reset() : groups.get(sum.group()).control()));
+        }
+        return sums;
+    }
+
+    /** 切れ目の番号。{@code item} が {@code null} なら {@code FINAL}。無ければ負。 */
+    private static int levelOf(List<ReportDescription.Control> controls, CobolParser.IdentifierContext item) {
+        for (int i = 0; i < controls.size(); i++) {
+            CobolParser.IdentifierContext control = controls.get(i).item();
+            if (item == null ? control == null : control != null
+                    && control.getText().equalsIgnoreCase(item.getText())) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /** {@code PAGE} 句。書かれなければ紙の切れ目を持たない報告書になる。 */
@@ -1149,6 +1267,7 @@ public final class DataDivisionBuilder {
                 }
             }
         }
+        boolean paged = limit != null;
         if (limit == null) {
             // 紙の大きさが分からなければ、どこで頁を改めるかも決まらない
             limit = Integer.MAX_VALUE;
@@ -1157,7 +1276,7 @@ public final class DataDivisionBuilder {
             report(origin, "PAGE LIMIT must be positive: " + limit);
             return null;
         }
-        return ReportDescription.PageShape.of(limit, heading, firstDetail, lastDetail, footing);
+        return ReportDescription.PageShape.of(paged, limit, heading, firstDetail, lastDetail, footing);
     }
 
     /** 割り付ける前の行。まだ記憶域を持たない。 */
@@ -1178,7 +1297,9 @@ public final class DataDivisionBuilder {
      * @return 組み立てられたら {@code true}
      */
     private boolean collectGroups(CobolParser.ReportDescriptionEntryContext rd, String report,
+                                  List<ReportDescription.Control> controls,
                                   List<ReportGroup> groups, List<PlannedLine> planned,
+                                  List<PlannedSum> sums,
                                   Origin origin) {
         String groupName = null;
         ReportGroup.Type type = null;
@@ -1187,14 +1308,16 @@ public final class DataDivisionBuilder {
         List<ReportGroup.ReportField> fields = new ArrayList<>();
         List<PlannedField> slots = new ArrayList<>();
         ReportGroup.Placement placement = null;
+        ReportGroup.Placement nextGroup = null;
+        int control = -1;
 
         for (CobolParser.ReportGroupEntryContext entry : rd.reportGroupEntry()) {
             Origin at = originOf(entry);
             int level = Integer.parseInt(entry.levelNumber().getText());
             ReportGroup.Placement written = placementOf(entry, at);
             if (level == 1) {
-                if (!closeGroup(groupName, type, groupOrigin, placement, lines, fields, slots,
-                        planned, report, groups, origin)) {
+                if (!closeGroup(groupName, type, control, nextGroup, groupOrigin, placement, lines,
+                        fields, slots, planned, report, groups, origin)) {
                     return false;
                 }
                 lines = new ArrayList<>();
@@ -1209,6 +1332,20 @@ public final class DataDivisionBuilder {
                 if (type == null) {
                     return false;
                 }
+                control = -1;
+                if (type == ReportGroup.Type.CONTROL_HEADING || type == ReportGroup.Type.CONTROL_FOOTING) {
+                    control = controlOf(entry, controls);
+                    if (control < 0) {
+                        report(at, "the CONTROL HEADING or FOOTING names an item that is not in the"
+                                + " CONTROL clause");
+                        return false;
+                    }
+                }
+                nextGroup = nextGroupOf(entry);
+                if (!addField(entry, report, controls, groups.size(), lines.size(), fields, slots,
+                        sums, at)) {
+                    return false;
+                }
                 continue;
             }
             if (type == null) {
@@ -1217,21 +1354,22 @@ public final class DataDivisionBuilder {
             }
             if (written != null) {
                 if (placement != null && !fields.isEmpty()) {
-                    closeLine(placement, report, groupName, lines, fields, slots, planned);
+                    closeLine(placement, report, groups.size(), lines, fields, slots, planned);
                     fields = new ArrayList<>();
                     slots = new ArrayList<>();
                 }
                 placement = written;
             }
-            if (!addField(entry, report, groupName, lines.size(), fields, slots, at)) {
+            if (!addField(entry, report, controls, groups.size(), lines.size(), fields, slots, sums, at)) {
                 return false;
             }
         }
-        return closeGroup(groupName, type, groupOrigin, placement, lines, fields, slots,
-                planned, report, groups, origin);
+        return closeGroup(groupName, type, control, nextGroup, groupOrigin, placement, lines, fields,
+                slots, planned, report, groups, origin);
     }
 
-    private boolean closeGroup(String groupName, ReportGroup.Type type, Origin groupOrigin,
+    private boolean closeGroup(String groupName, ReportGroup.Type type, int control,
+                               ReportGroup.Placement nextGroup, Origin groupOrigin,
                                ReportGroup.Placement placement,
                                List<ReportGroup.ReportLine> lines,
                                List<ReportGroup.ReportField> fields, List<PlannedField> slots,
@@ -1245,17 +1383,17 @@ public final class DataDivisionBuilder {
                 report(origin, "a report group line needs a LINE clause: " + groupName);
                 return false;
             }
-            closeLine(placement, report, groupName, lines, fields, slots, planned);
+            closeLine(placement, report, groups.size(), lines, fields, slots, planned);
         }
-        groups.add(new ReportGroup(groupName, type, lines, groupOrigin));
+        groups.add(new ReportGroup(groupName, type, control, nextGroup, lines, groupOrigin));
         return true;
     }
 
-    private void closeLine(ReportGroup.Placement placement, String report, String groupName,
+    private void closeLine(ReportGroup.Placement placement, String report, int group,
                            List<ReportGroup.ReportLine> lines,
                            List<ReportGroup.ReportField> fields, List<PlannedField> slots,
                            List<PlannedLine> planned) {
-        String recordName = "RW-L$" + report + "$" + groupName + "$" + lines.size();
+        String recordName = "RW-L$" + report + "$" + group + "$" + lines.size();
         planned.add(new PlannedLine(recordName, List.copyOf(slots)));
         lines.add(new ReportGroup.ReportLine(placement, recordName, List.copyOf(fields)));
     }
@@ -1271,11 +1409,46 @@ public final class DataDivisionBuilder {
                 return new ReportGroup.Placement(ReportGroup.Placement.Kind.NEXT_PAGE, 0);
             }
             int n = Integer.parseInt(line.NUMBER().getText());
+            if (line.PAGE() != null) {
+                return new ReportGroup.Placement(ReportGroup.Placement.Kind.ABSOLUTE_NEXT_PAGE, n);
+            }
             return new ReportGroup.Placement(line.PLUS() == null
                     ? ReportGroup.Placement.Kind.ABSOLUTE
                     : ReportGroup.Placement.Kind.RELATIVE, n);
         }
         return null;
+    }
+
+    private static ReportGroup.Placement nextGroupOf(CobolParser.ReportGroupEntryContext entry) {
+        for (CobolParser.ReportGroupClauseContext clause : entry.reportGroupClause()) {
+            CobolParser.NextGroupClauseContext next = clause.nextGroupClause();
+            if (next == null) {
+                continue;
+            }
+            if (next.PAGE() != null) {
+                return new ReportGroup.Placement(ReportGroup.Placement.Kind.NEXT_PAGE, 0);
+            }
+            return new ReportGroup.Placement(next.PLUS() == null
+                    ? ReportGroup.Placement.Kind.ABSOLUTE
+                    : ReportGroup.Placement.Kind.RELATIVE, Integer.parseInt(next.NUMBER().getText()));
+        }
+        return null;
+    }
+
+    /** 制御の見出しと脚注が受け持つ切れ目。項目を書かなければ、1 つだけの制御か {@code FINAL} である。 */
+    private static int controlOf(CobolParser.ReportGroupEntryContext entry,
+                                 List<ReportDescription.Control> controls) {
+        for (CobolParser.ReportGroupClauseContext clause : entry.reportGroupClause()) {
+            if (clause.typeClause() == null) {
+                continue;
+            }
+            CobolParser.ReportGroupTypeContext type = clause.typeClause().reportGroupType();
+            if (type.identifier() == null && type.FINAL() == null && controls.size() == 1) {
+                return 0;
+            }
+            return levelOf(controls, type.identifier());
+        }
+        return -1;
     }
 
     private ReportGroup.Type typeOf(CobolParser.ReportGroupEntryContext entry, Origin origin) {
@@ -1285,8 +1458,9 @@ public final class DataDivisionBuilder {
             }
             CobolParser.ReportGroupTypeContext type = clause.typeClause().reportGroupType();
             if (type.CONTROL() != null) {
-                report(origin, "CONTROL HEADING and CONTROL FOOTING are not supported yet");
-                return null;
+                return type.HEADING() != null
+                        ? ReportGroup.Type.CONTROL_HEADING
+                        : ReportGroup.Type.CONTROL_FOOTING;
             }
             if (type.DETAIL() != null) {
                 return ReportGroup.Type.DETAIL;
@@ -1309,7 +1483,8 @@ public final class DataDivisionBuilder {
                 case "DE" -> ReportGroup.Type.DETAIL;
                 case "PF" -> ReportGroup.Type.PAGE_FOOTING;
                 case "RF" -> ReportGroup.Type.REPORT_FOOTING;
-                case "CH", "CF" -> null;
+                case "CH" -> ReportGroup.Type.CONTROL_HEADING;
+                case "CF" -> ReportGroup.Type.CONTROL_FOOTING;
                 default -> null;
             };
             if (abbreviated == null) {
@@ -1323,13 +1498,18 @@ public final class DataDivisionBuilder {
 
     /** 欄 1 個。{@code COLUMN} と {@code PICTURE} を持つ項目だけが紙に文字を置く。 */
     private boolean addField(CobolParser.ReportGroupEntryContext entry, String report,
-                             String groupName, int lineIndex,
+                             List<ReportDescription.Control> controls, int group, int lineIndex,
                              List<ReportGroup.ReportField> fields, List<PlannedField> slots,
+                             List<PlannedSum> sums,
                              Origin origin) {
         Integer column = null;
         Picture picture = null;
         CobolParser.IdentifierContext source = null;
         LiteralValue value = null;
+        boolean indicate = false;
+        List<CobolParser.IdentifierContext> added = new ArrayList<>();
+        List<String> upon = new ArrayList<>();
+        int reset = -1;
         for (CobolParser.ReportGroupClauseContext clause : entry.reportGroupClause()) {
             if (clause.columnNumberClause() != null) {
                 column = Integer.parseInt(clause.columnNumberClause().NUMBER().getText());
@@ -1340,9 +1520,45 @@ public final class DataDivisionBuilder {
             } else if (clause.valueClause() != null) {
                 value = literalOf(clause.valueClause().valueRange(0).literal(0), origin);
             } else if (clause.sumClause() != null) {
-                report(origin, "SUM counters in a report are not supported yet");
+                CobolParser.SumClauseContext sum = clause.sumClause();
+                boolean onGroups = false;
+                for (int i = 1; i < sum.getChildCount(); i++) {
+                    org.antlr.v4.runtime.tree.ParseTree child = sum.getChild(i);
+                    if (child == sum.UPON()) {
+                        onGroups = true;
+                    } else if (child == sum.RESET()) {
+                        break;
+                    } else if (child instanceof CobolParser.IdentifierContext name) {
+                        if (onGroups) {
+                            upon.add(name.getText().toUpperCase(Locale.ROOT));
+                        } else {
+                            added.add(name);
+                        }
+                    }
+                }
+                if (sum.RESET() != null) {
+                    reset = levelOf(controls, sum.FINAL() != null ? null
+                            : sum.identifier(sum.identifier().size() - 1));
+                    if (reset < 0) {
+                        report(origin, "RESET names an item that is not in the CONTROL clause");
+                        return false;
+                    }
+                }
+            } else if (clause.INDICATE() != null) {
+                indicate = true;
+            }
+        }
+        DataItem counter = null;
+        if (!added.isEmpty()) {
+            if (picture == null || value != null || source != null) {
+                report(origin, "a SUM counter needs a PICTURE and excludes SOURCE and VALUE");
                 return false;
             }
+            String written = entry.dataName() == null || entry.dataName().IDENTIFIER() == null
+                    ? null : entry.dataName().getText().toUpperCase(Locale.ROOT);
+            counter = sumCounter(written == null ? "RW-S$" + report + "$" + sums.size() : written,
+                    picture, added, origin);
+            sums.add(new PlannedSum(written, counter, group, added, upon, reset));
         }
         if (column == null) {
             // COLUMN を書かない項目は紙に文字を置かない。行の入れ物にすぎない
@@ -1352,15 +1568,38 @@ public final class DataDivisionBuilder {
             report(origin, "a report field with COLUMN needs a PICTURE");
             return false;
         }
-        if (source == null && value == null) {
-            report(origin, "a report field needs SOURCE or VALUE");
+        if (source == null && value == null && counter == null) {
+            report(origin, "a report field needs SOURCE, SUM or VALUE");
             return false;
         }
-        String slotName = "RW-F$" + report + "$" + groupName + "$" + lineIndex
+        String slotName = "RW-F$" + report + "$" + group + "$" + lineIndex
                 + "$" + fields.size();
         slots.add(new PlannedField(slotName, column, picture, value, origin));
-        fields.add(new ReportGroup.ReportField(slotName, source, value, origin));
+        fields.add(new ReportGroup.ReportField(slotName, source, value, counter, indicate, origin));
         return true;
+    }
+
+    /**
+     * 合計の数え札。データ名を書いてあれば、その名前で手続きからも読める。
+     *
+     * <p>桁は 18 桁とし、小数部は欄と足す項目のうち長いほうに合わせる。欄の PICTURE の桁で持つと、
+     * 上の切れ目へ繰り上げる前に桁が落ちる。
+     */
+    private DataItem sumCounter(String name, Picture picture, List<CobolParser.IdentifierContext> operands,
+                                Origin origin) {
+        int scale = Math.max(0, picture.scale());
+        for (CobolParser.IdentifierContext operand : operands) {
+            DataItem item = declared(operand);
+            if (item != null && item.picture() != null) {
+                scale = Math.max(scale, item.picture().scale());
+            }
+        }
+        DataItem slot = new DataItem(INDEPENDENT_LEVEL, name, origin);
+        slot.setPicture(PictureParser.parse(scale == 0 ? "S9(18)"
+                : "S9(" + Math.max(1, 18 - scale) + ")V9(" + Math.min(17, scale) + ")"));
+        slot.setUsage(Usage.COMP_3);
+        records.add(slot);
+        return slot;
     }
 
     private Picture pictureOf(CobolParser.PictureClauseContext clause, Origin origin) {
@@ -1390,7 +1629,8 @@ public final class DataDivisionBuilder {
         for (DataItem record : fileRecords.getOrDefault(file, List.of())) {
             width = Math.max(width, record.length());
         }
-        return width;
+        // RECORD CONTAINS に書いた長さは、欄がどこまで届くかによらない
+        return Math.max(width, reportRecordLengths.getOrDefault(file, 0));
     }
 
     /** 行 1 本を、そのファイルのレコード領域として置く。 */
@@ -1445,7 +1685,14 @@ public final class DataDivisionBuilder {
                 reportSlot("RW-TGT$" + report, "S9(9)", origin),
                 reportSlot("RW-ADV$" + report, "S9(9)", origin),
                 reportSlot("RW-ON$" + report, "9", origin),
-                reportSlot("RW-EJ$" + report, "9", origin));
+                reportSlot("RW-EJ$" + report, "9", origin),
+                reportSlot("RW-PH$" + report, "S9(9)", origin),
+                reportSlot("RW-LST$" + report, "S9(9)", origin),
+                reportSlot("RW-TRN$" + report, "9", origin),
+                reportSlot("RW-NP$" + report, "9", origin),
+                reportSlot("RW-GI$" + report, "9", origin),
+                reportSlot("RW-LV$" + report, "9(4)", origin),
+                reportSlot("RW-SUP$" + report, "9", origin));
     }
 
     private DataItem reportSlot(String name, String picture, Origin origin) {

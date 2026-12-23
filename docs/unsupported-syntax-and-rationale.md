@@ -35,7 +35,7 @@
 | 未対応構文 / 項目 | 構文例 | 未対応の理由・設計判断 | 今後の方針・暫定対応 |
 | --- | --- | --- | --- |
 | **19〜31 桁の 2 進項目 (16 バイトバイナリ)** | `PIC S9(20) COMP-4`, `COMP-5` | 現在の 2 進整数（`COMP`, `COMP-4`, `COMP-5`）は 2, 4, 8 バイト（最大 18 桁 / `long` 範囲）まで対応。16 バイト整数の算術・ビット操作は JVM 上で 128 ビット整数型が存在しないため未対応（P-005）。 | `BigInteger` または独自 128 ビット整数演算器を導入して対応予定。 |
-| **POINTER の算術・比較、`FUNCTION-POINTER` / `PROCEDURE-POINTER`** | `SET PTR UP BY 4` | `USAGE POINTER` の基本項目、`SET ... TO NULL`、`SET ptr TO ADDRESS OF 項目`、`SET ADDRESS OF 連絡節 TO ptr` は実装済み（P-123、設計 85 §6、P-150）。POINTER には実行単位の中で振った番号を置くので、番地の算術、条件式での `ADDRESS OF`、`FUNCTION-POINTER` / `PROCEDURE-POINTER` は意味のある値を作れず断る。 | POINTER を数として使う資産が見つかれば、記憶域を 1 つの番地空間に並べる設計を検討する。 |
+| **条件式での `ADDRESS OF`、`FUNCTION-POINTER` / `PROCEDURE-POINTER`** | `IF ADDRESS OF A = PTR` | `USAGE POINTER` の基本項目、`SET ... TO NULL`、`SET ptr TO ADDRESS OF 項目` (添字つきを含む)、`SET ADDRESS OF 連絡節 TO ptr`、`SET ptr UP BY` / `DOWN BY` は実装済み（P-123、設計 85 §6、P-150）。 | 使う資産が見つかれば足す。 |
 | **`USAGE NATIONAL` / `DISPLAY-1` (UTF-16 / DBCS 項目)** | `01 N-DATA PIC N(10) USAGE NATIONAL.`<br>`01 G-DATA PIC G(10) USAGE DISPLAY-1.` | ホスト固有の DBCS（シフトアウト `0x0E` / シフトイン `0x0F` を伴う固定長バイト列）および UTF-16項目のアライメントとコード変換が未実装（P-006, FR-031）。 | 日本語コードページ拡張（P-002: IBM-1390/1399）とあわせてフェーズ 2 以降で対応予定。**`PIC X` にバイトとして入れた日本語は現在も扱える**（16 進定数・ファイル・`CALL` の引数から入る経路）。その範囲は `docs/design/28-japanese-verification.md` で不変量として固定してある。 |
 | **66 レベル (`RENAMES` 句)** | `66 NEW-NAME RENAMES A THRU B.` | 既存項目の開始位置から終了位置までをまたいで別名定義する構文。記憶域の割り付け規則が通常の階層ツリーと異なり、参照解決器で未実装（設計 50, P-006）。 | `DataLayout` におけるクロス階層オフセット計算の拡張により対応予定。 |
 | **入れ子プログラム (`NESTED PROGRAM`)** | `IDENTIFICATION DIVISION.` ... `PROGRAM-ID. INNER.` ... `END PROGRAM INNER.` | 単一ソース内にプログラムが並ぶ並列配置（`PROGRAM A ... END PROGRAM A. PROGRAM B ...`）には対応しているが、プログラムの内部に別のプログラムを入れ子定義する構文はスコープ解決が未実装（P-070）。 | 静的親プログラムのシンボル探索チェーンを実装して対応予定。 |
@@ -48,8 +48,7 @@
 | --- | --- | --- | --- |
 | **`INITIALIZE ... REPLACING` にデータ項目を指定する形** | `INITIALIZE WS-GRP REPLACING NUMERIC BY WS-VAL` | `INITIALIZE ... REPLACING ... BY 定数`（リテラル）はコンパイル時に初期化バイトイメージを事前生成して高速展開できるが、受取値が実行時変数の場合は静的イメージ展開が使えないため未対応（P-033）。 | 実行時に型ごとのループ転記を行うランタイムヘルパーを生成する方式へ拡張予定。 |
 | **多次元表に対する `SEARCH ALL`** | `SEARCH ALL TAB(WS-I, WS-J)` | `SEARCH ALL` は 2 分探索を行うため、探索キーの位置を自身で計算する必要がある。外側の表の添字（多次元）を受け取って内側を探索するコード生成経路が未実装（設計 60）。 | 外側添字をキャプチャして 2 分探索のインデックス計算を行う機構を追加予定。 |
-| **浮動小数点項目 (`COMP-1` / `COMP-2`) の除算・べき乗・`ADD` 等の文・`ON SIZE ERROR`** | `COMPUTE WS-F = WS-F / 3` | 実機は式を浮動小数点で評価する。除算とべき乗の中間結果の精度は 10 進の厳密計算と食い違うため、近い値を返さず断る（P-127）。転記・比較・`+ - *` の `COMPUTE` は対応済み。 | 実機の結果を取り、`HexFloatArithmetic` で浮動小数点の演算として入れる。 |
-| **浮動小数点項目 (`COMP-1` / `COMP-2`) の `DISPLAY`** | `DISPLAY WS-FLOAT-COMP1` | HFP (IBM 16進浮動小数点) および IEEE 浮動小数の内部バイナリから、ホスト互換の表示形式文字列（指数表記・仮数部フォーマット）への変換整形器が未実装（`ProgramGenerator.java` で診断）。 | 浮動小数点フォーマッタをランタイムに追加して対応予定。 |
+| **浮動小数点の `DIVIDE ... REMAINDER`** | `DIVIDE A BY B GIVING C REMAINDER D` (D が `COMP-1`) | 言語仕様が許さないので断る。ほかの算術、`ON SIZE ERROR`、`DISPLAY` は実装済み（P-127）。 | 対応しない。 |
 | **`CALL ... BY VALUE` (COBOL 呼出)** | `CALL 'SUB' USING BY VALUE WS-ARG` | 現在の `CALL` は `BY REFERENCE`（参照渡し）および `BY CONTENT`（値コピー渡し）に対応。C 言語等のネイティブ呼出を想定したプリミティブスタック渡し（`BY VALUE`）は COBOL 相互呼出としては未対応（P-090）。 | Java 相互運用層（設計 75）の ABI 拡張にて対応予定。 |
 | **動的呼出の `CANCEL` 文におけるクラスアンロード** | `CANCEL 'SUBPGM'` | `CANCEL` はプログラムの `WORKING-STORAGE` を次回呼出時に初期状態へリセットするセマンティクスを実装しているが、JVM の仕様上ロード済み `.class` を個別にアンロードすることはできないため、クラスの完全破棄・再ロードは行われない（L2 観測等価として実装）。 | 業務観測上の結果は等価であるため、現在のメモリ再初期化方式を維持。 |
 
@@ -59,9 +58,7 @@
 
 | 未対応構文 / 項目 | 構文例 | 未対応の理由・設計判断 | 今後の方針・暫定対応 |
 | --- | --- | --- | --- |
-| **報告書の制御の切れ目 (`CONTROL` / `CONTROL HEADING` / `CONTROL FOOTING`)** | `CONTROLS ARE FINAL DEPT-CD`<br>`TYPE IS CONTROL FOOTING DEPT-CD` | 報告書作成機能のうち、固定の頁制御（`PAGE LIMIT`, `HEADING`, `FIRST/LAST DETAIL`, `FOOTING`, `INITIATE`, `GENERATE DETAIL`, `TERMINATE`）は通常レコード入出力へ展開して実装済み（L1 / FR-214）。しかし、ブレークキー（`CONTROL` 項目）の変化を検知して小計・合計行を自動出力する制御ステートマシンは未実装（P-078, C-4）。 | キー値の直前比較とブレーク時フッター処理のコード生成を追加予定。 |
-| **自動集計句 (`SUM` 句)** | `05 LINE PLUS 1. 10 COLUMN 20 SUM AMOUNT.` | 明細出力時に値を累積し、コントロールブレーク時に集計値を印字する自動累計機能（P-078）。 | 上記の `CONTROL` ブレーク制御とセットで段階的にサポート予定。 |
-| **報告書全体の一括出力 (`GENERATE 報告書名`)** | `GENERATE RPT-SUMMARY` | `GENERATE 明細グループ名` は対応済みだが、報告書名そのものを指定して明細を出力せず集計のみを行う形式（サマリーレポート）は制御ブレークが必須となるため未対応（`ProcedureBuilder.java`）。 | 制御ブレーク実装後に対応予定。 |
+| **`NEXT GROUP` 句 / `GROUP INDICATE`** | `NEXT GROUP PLUS 2` | 制御の切れ目、`SUM`、`USE BEFORE REPORTING`、`SUPPRESS PRINTING` は実装済み（P-078、設計 65）。集団の後の行送りと、同じ値の印字を省く形はまだ持たない。 | 使う資産が見つかれば足す。 |
 
 ---
 
@@ -69,14 +66,12 @@
 
 | 未対応構文 / 項目 | 構文例 | 未対応の理由・設計判断 | 今後の方針・暫定対応 |
 | --- | --- | --- | --- |
-| **CICS BMS (Basic Mapping Support) 画面入出力** | `EXEC CICS SEND MAP('...') END-EXEC`<br>`EXEC CICS RECEIVE MAP('...') END-EXEC` | 3270 端末プロトコルおよび BMS データストリームは再現しない設計（C-7, ADR-0010）。BMS マクロ (DFHMSD / DFHMDI / DFHMDF) の中立モデル `BmsModel` への解析、`COPY mapset` による記号マップ写し句の生成、`DFHAID` は実装済み（P-112）。`SEND MAP` / `RECEIVE MAP` / `SEND TEXT` / `SEND CONTROL` の初期 subset は中立な画面 snapshot として実装済み（設計 79 §8、P-117〜P-119）。`DFHBMSCA`、`ERASEAUP` / `ACCUM` / `PAGING`、会話型の RECEIVE、Thymeleaf 画面は未実装。 | Web 画面アダプタとして段階実装中。 |
+| **CICS BMS (Basic Mapping Support) 画面入出力** | `EXEC CICS SEND MAP('...') END-EXEC`<br>`EXEC CICS RECEIVE MAP('...') END-EXEC` | 3270 端末プロトコルおよび BMS データストリームは再現しない設計（C-7, ADR-0010）。BMS マクロ (DFHMSD / DFHMDI / DFHMDF) の中立モデル `BmsModel` への解析、`COPY mapset` による記号マップ写し句の生成、`DFHAID` は実装済み（P-112）。`SEND MAP` / `RECEIVE MAP` / `SEND TEXT` / `SEND CONTROL` の初期 subset は中立な画面 snapshot として実装済み（設計 79 §8、P-117〜P-119）。`DFHBMSCA`、`HANDLE AID`、`ERASEAUP`、データ名の `MAP` / `CURSOR` も実装済み（P-201）。`ACCUM` / `PAGING`、map を使わない `SEND` / `RECEIVE` は未実装。 | Web 画面アダプタとして段階実装中。 |
 | **CICS file control の、文書が条件を示さない形** | `EXEC CICS REWRITE FILE('F') FROM(A) END-EXEC` (鍵を変える) | KSDS / RRDS / ESDS / BDAM の READ / WRITE / REWRITE / DELETE / UNLOCK と browse、`RBA` / `XRBA`、`TOKEN`、`NOSUSPEND`、`CONSISTENT` / `REPEATABLE`、`MASSINSERT`、`DEBKEY` / `DEBREC`、構成した自 region の `SYSID`、`SET` は暫定の仕様で実装済み（設計 82 §3、設計 85 §4・§5、P-136、P-147、P-151）。鍵を変える REWRITE、EQUAL で始めた browse の位置づけ直しなど、文書が条件を示さない形は実行時に失敗させる。 | 実機の振る舞いを採ってから足す。 |
 | **CICS キューの一部 (`ITEM` も `NEXT` も無い `READQ TS`)** | `EXEC CICS READQ TS QUEUE('Q') INTO(A) END-EXEC` | `WRITEQ` / `READQ` / `DELETEQ` の `TS` / `TD` は 1 つの JVM の中のキューとして実装済み（設計 82 §4・§5、P-137）。trigger level による task の開始は設計 83 (P-144)、区画外の TD (順編成のデータセット) と回復可能なキュー (STRICT の UOW に入る) は設計 85 §7 (P-148)、構成した自 region の `SYSID` と `NOSUSPEND` は設計 85 §4 (P-149) で実装済み。`SET` は設計 85 §5.5 (P-151) で実装済み。`ITEM` も `NEXT` も無い `READQ TS` は、頁が既定を示さないので断る。 | 既定を公開文書か実機で確かめてから足す。 |
 | **CICS START の一部 (`USERID` と `TERMID` の併記)** | `EXEC CICS START TRANSID('TX02') USERID('U1') TERMID('T001') END-EXEC` | 端末を持たない task を起こす `START` と、`RETRIEVE`、`CANCEL REQID` は実装済み（設計 82 §6、P-138）。`PROTECT` も実装済み（P-141）。端末へ出す `TERMID` は `JdbcCicsStarts` の構成で実装済み（設計 83 §5、P-144）。`RETRIEVE WAIT` も端末へ出す task で実装済み。別の利用者で動かす `USERID` は代理の権限を確かめて実装済み（設計 84、P-145）。`CHANNEL` / `ATTACH` / `NOCHECK` / `SYSID`、REQID の無い `CANCEL` (POST を持たないので NOTFND) は暫定の仕様で実装済み（設計 85 §8、P-149）。`RETRIEVE SET` は設計 85 §5.5 (P-151) で実装済み。`USERID` と `TERMID` の併記は、どちらの user ID で動くかを確かめていないので断る。 | 併記は実機の振る舞いを確かめて設計する。 |
-| **動的 CICS オプション (`TRANSID(項目名)` 等)** | `EXEC CICS RETURN TRANSID(WS-TRN) END-EXEC` | `LINK` / `XCTL` の `PROGRAM(項目名)` は 1〜8 byte の英数字項目、`ABEND ABCODE(項目名)` は 4 byte の英数字項目に限って対応済み（設計 79 §4、P-124）。`TRANSID` / `LENGTH` のデータ名は未対応で、静的定数に限定して受理（P-097）。 | 設計 79 の順序で拡張する。 |
-| **CICS チャネル・コンテナ (`CHANNEL` / `CONTAINER`)** | `EXEC CICS LINK PROGRAM('...') CHANNEL('...') END-EXEC` | 32KB を超える大容量データ受け渡し用のチャネル・コンテナ機構は初期サブセットに含まれず未対応。 | COMMAREA（32KB 上限）の検証完了後、次期マイルストーンで対応予定。 |
-| **`HANDLE ABEND PROGRAM(...)`** | `EXEC CICS HANDLE ABEND PROGRAM('ERRPRG') END-EXEC` | `HANDLE ABEND LABEL(段落名)`, `CANCEL`, `RESET` は実装済みだが、異常終了時に別プログラムを起動して回復を試みる形式は未対応（設計 77）。 | CICS タスク境界でのプログラム起動回復フックを追加予定。 |
-| **Db2 動的 SQL (`PREPARE`, `EXECUTE`, `DESCRIBE`)** | `EXEC SQL PREPARE STMT FROM :SQL-STR END-EXEC` | 現在の `cobol-db2` は静的 SQL（単一行 `SELECT`, `INSERT`, `UPDATE`, `DELETE`, 静的カーソル `OPEN`/`FETCH`/`CLOSE`）および Spring トランザクション連携に対応。実行時に SQL 文を組み立てる動的 SQL は未対応（設計 77）。 | 動的 SQL 実行器および SQLDA バッファの対応を検討予定。 |
+| **`GET CONTAINER` / `PUT CONTAINER` の `DATATYPE`・`INTOCCSID`** | `EXEC CICS PUT CONTAINER('C') FROM(A) CHAR END-EXEC` | `SET` / `NODATA` / `APPEND` を含むほかの形は実装済み（P-201）。文字コードを変えて受け渡す形は未対応。 | 使う資産が見つかれば足す。 |
+| **`DSNUTILB` の LOAD 以外のユーティリティ** | `REORG TABLESPACE A.B` | `DESCRIBE` と SQLDA（P-202）、`DSNTEP2` / `DSNTIAUL` / LOAD（P-205）は実装済み。`REORG`・`RUNSTATS`・`COPY` などは JDBC の先のデータベースの保守であり、復帰コード 8 で断る。 | データベース側の道具で行う。 |
 
 ---
 

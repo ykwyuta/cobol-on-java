@@ -248,19 +248,135 @@ class ReportWriterTest {
     }
 
     @Test
-    @DisplayName("制御の切れ目を伴う報告書は、書けないと断る (FR-214)")
-    void controlBreaksAreRefused() {
-        CobolCompiler.Result result = CobolCompiler.standard().compile(FILE, program(List.of(
+    @DisplayName("制御の切れ目で小計を置き、合計を上の切れ目へ繰り上げる (FR-214)")
+    void controlBreaksPresentSubtotals() {
+        List<String> report = List.of(
                 "RD  SALES-REPORT",
-                "    CONTROLS ARE FINAL",
-                "    PAGE LIMIT IS 4 LINES.",
-                "01  SALES-LINE",
-                "    TYPE IS DETAIL.",
-                "    03  LINE PLUS 1 COLUMN 1 PIC X(6) SOURCE IS WS-TEXT."),
+                "    CONTROLS ARE FINAL WS-TEXT.",
+                "01  SALES-LINE TYPE DETAIL LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(1) SOURCE WS-TEXT GROUP INDICATE.",
+                "    03  COLUMN 2 PIC Z(4)9 SOURCE WS-N.",
+                "01  TYPE CONTROL HEADING WS-TEXT LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(6) SOURCE WS-TEXT.",
+                "01  TYPE CONTROL FOOTING WS-TEXT LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(1) SOURCE WS-TEXT.",
+                "    03  SUB-T COLUMN 2 PIC Z(4)9 SUM WS-N.",
+                "01  TYPE CF FINAL LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(1) VALUE '*'.",
+                "    03  COLUMN 2 PIC Z(4)9 SUM SUB-T.");
+        run(program(report,
+                "    INITIATE SALES-REPORT",
+                "    MOVE 'A' TO WS-TEXT MOVE 1 TO WS-N GENERATE SALES-LINE",
+                "    MOVE 2 TO WS-N GENERATE SALES-LINE",
+                "    MOVE 'B' TO WS-TEXT MOVE 5 TO WS-N GENERATE SALES-LINE",
+                "    TERMINATE SALES-REPORT."));
+        // 脚注の制御項目は、切れ目の前の値である。GROUP INDICATE は切れ目のあとの 1 回だけ出る
+        assertEquals("A|A    1|     2|A    3|B|B    5|B    5|*    8|", paper());
+    }
+
+    @Test
+    @DisplayName("GENERATE 報告書名は本文を置かずに、切れ目と合計だけを進める (FR-214)")
+    void summaryReportingOmitsDetails() {
+        List<String> report = List.of(
+                "RD  SALES-REPORT CONTROL IS WS-TEXT.",
+                "01  SALES-LINE TYPE DETAIL LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(6) SOURCE WS-TEXT.",
+                "01  TYPE CONTROL FOOTING WS-TEXT LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(1) SOURCE WS-TEXT.",
+                "    03  COLUMN 2 PIC Z(4)9 SUM WS-N.");
+        run(program(report,
+                "    INITIATE SALES-REPORT",
+                "    MOVE 'A' TO WS-TEXT MOVE 1 TO WS-N GENERATE SALES-REPORT",
+                "    MOVE 2 TO WS-N GENERATE SALES-REPORT",
+                "    MOVE 'B' TO WS-TEXT GENERATE SALES-REPORT",
+                "    TERMINATE SALES-REPORT."));
+        assertEquals("A    3|B    2|", paper());
+    }
+
+    @Test
+    @DisplayName("1 つの段落に GENERATE を何度書いても、メソッドの大きさの上限を越えない")
+    void manyGeneratesShareOneRoutine() {
+        String[] procedure = new String[62];
+        java.util.Arrays.fill(procedure, "    GENERATE SALES-LINE");
+        procedure[0] = "    INITIATE SALES-REPORT";
+        procedure[61] = "    TERMINATE SALES-REPORT.";
+        run(program(HEADED, procedure));
+        assertTrue(paper().startsWith("HEADER||ITEM-A|"));
+    }
+
+    @Test
+    @DisplayName("CONTROL 句に無い項目の制御の脚注は断る (FR-214)")
+    void anUnknownControlIsRefused() {
+        CobolCompiler.Result result = CobolCompiler.standard().compile(FILE, program(List.of(
+                "RD  SALES-REPORT CONTROL IS WS-TEXT.",
+                "01  TYPE CONTROL FOOTING WS-N LINE PLUS 1.",
+                "    03  COLUMN 1 PIC X(6) SOURCE IS WS-TEXT."),
                 "    INITIATE SALES-REPORT",
                 "    TERMINATE SALES-REPORT."));
         assertFalse(result.succeeded());
-        assertTrue(result.diagnostics().toString().contains("CONTROL"),
-                result.diagnostics().toString());
+        assertTrue(result.diagnostics().toString().contains("CONTROL"), result.diagnostics().toString());
+    }
+
+    private static final List<String> SUBTOTALS = List.of(
+            "RD  SALES-REPORT CONTROL IS WS-TEXT.",
+            "01  SALES-LINE TYPE DETAIL LINE PLUS 1.",
+            "    03  COLUMN 1 PIC X(1) SOURCE WS-TEXT.",
+            "    03  COLUMN 2 PIC Z(4)9 SOURCE WS-N.",
+            "01  SUB-LINE TYPE CONTROL FOOTING WS-TEXT LINE PLUS 1.",
+            "    03  COLUMN 1 PIC X(1) VALUE '*'.",
+            "    03  SUB-T COLUMN 2 PIC Z(4)9 SUM WS-N.");
+
+    private static String withDeclarative(String source, String... section) {
+        StringBuilder declarative = new StringBuilder();
+        FixedFormatSource.append(declarative, "PROCEDURE DIVISION.");
+        FixedFormatSource.append(declarative, "DECLARATIVES.");
+        for (String line : section) {
+            FixedFormatSource.append(declarative, line);
+        }
+        FixedFormatSource.append(declarative, "END DECLARATIVES.");
+        FixedFormatSource.append(declarative, "MAIN-PART SECTION.");
+        StringBuilder division = new StringBuilder();
+        FixedFormatSource.append(division, "PROCEDURE DIVISION.");
+        return source.replace(division, declarative);
+    }
+
+    @Test
+    @DisplayName("USE BEFORE REPORTINGの節は集団を置く直前に動き、SUPPRESS PRINTINGはその1回だけ行も行番号も進めない")
+    void useBeforeReportingCanSuppressAGroup() {
+        String printed = run(withDeclarative(program(SUBTOTALS,
+                "    INITIATE SALES-REPORT",
+                "    MOVE 'A' TO WS-TEXT MOVE 1 TO WS-N GENERATE SALES-LINE",
+                "    MOVE 'B' TO WS-TEXT MOVE 5 TO WS-N GENERATE SALES-LINE",
+                "    MOVE 'C' TO WS-TEXT MOVE 7 TO WS-N GENERATE SALES-LINE",
+                "    TERMINATE SALES-REPORT."),
+                "SUB-SEC SECTION.",
+                "    USE BEFORE REPORTING SUB-LINE.",
+                "SUB-PARA.",
+                "    DISPLAY WS-TEXT LINE-COUNTER.",
+                "    IF WS-TEXT = 'B' SUPPRESS PRINTING."));
+        // 制御の脚注の節からは、切れ目の前の制御項目が見える
+        assertEquals("A    1|*    1|B    5|C    7|*    7|", paper());
+        String[] lines = printed.split("\\|");
+        assertEquals(3, lines.length, printed);
+        assertTrue(lines[0].startsWith("A") && lines[1].startsWith("B") && lines[2].startsWith("C"), printed);
+        assertTrue(lines[2].endsWith("4"), printed);
+    }
+
+    @Test
+    @DisplayName("SUPPRESSはUSE BEFORE REPORTINGの節の外では断り、節の中のGENERATEと未定義の集団も断る")
+    void useBeforeReportingIsChecked() {
+        assertRefused(program(SUBTOTALS, "    SUPPRESS PRINTING."), "SUPPRESS PRINTING can appear only");
+        assertRefused(withDeclarative(program(SUBTOTALS, "    CONTINUE."),
+                "SUB-SEC SECTION.", "    USE BEFORE REPORTING NO-LINE.", "SUB-PARA.", "    CONTINUE."),
+                "undefined report group");
+        assertRefused(withDeclarative(program(SUBTOTALS, "    CONTINUE."),
+                "SUB-SEC SECTION.", "    USE BEFORE REPORTING SUB-LINE.", "SUB-PARA.",
+                "    GENERATE SALES-LINE."), "GENERATE cannot appear");
+    }
+
+    private static void assertRefused(String source, String message) {
+        CobolCompiler.Result result = CobolCompiler.standard().compile(FILE, source);
+        assertFalse(result.succeeded());
+        assertTrue(result.diagnostics().toString().contains(message), () -> result.diagnostics().toString());
     }
 }

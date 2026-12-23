@@ -55,6 +55,16 @@ class IcetoolTest {
         }
     }
 
+    /** 前の実行が作ったものを消す。残っていれば {@code NEW} が誤りになる。 */
+    private void discard(String name) {
+        try {
+            Files.deleteIfExists(directory.resolve(name));
+            Files.deleteIfExists(directory.resolve(name + ".meta"));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     private String read(String name) {
         try {
             return CodePages.DEFAULT.decode(Files.readAllBytes(directory.resolve(name)));
@@ -182,27 +192,29 @@ class IcetoolTest {
     }
 
     @Test
-    @DisplayName("EMPTY は空でなければ復帰コードを立てる (FR-137)")
-    void emptyFailsWhenThereAreRecords() {
+    @DisplayName("COUNT の条件は、当てはまるときに復帰コードを立てる (FR-137)")
+    void countSetsTheCodeWhenTheCriterionIsMet() {
         write("IN.DAT", "AAA", 3);
+        String[] in = {"//IN       DD   DSN=IN.DAT,DISP=SHR"};
 
-        JobRunner.Result result = tool(new String[] {
-            "//IN       DD   DSN=IN.DAT,DISP=SHR"},
-                "  COUNT FROM(IN) EMPTY");
-
-        assertEquals(12, result.returnCode());
-        assertTrue(output().contains("NOT AS EXPECTED"), output());
+        // DFSORT の手引き: EMPTY は「0 件なら 12」。以前は逆に立てていた
+        assertEquals(0, tool(in, "  COUNT FROM(IN) EMPTY").returnCode());
+        assertEquals(12, tool(in, "  COUNT FROM(IN) NOTEMPTY").returnCode());
+        assertEquals(4, tool(in, "  COUNT FROM(IN) NOTEMPTY RC4").returnCode());
+        assertEquals(8, tool(in, "  COUNT FROM(IN) NOTEQUAL(5) RC8").returnCode());
+        assertEquals(12, tool(in, "  COUNT FROM(IN) ADD(2) EQUAL(3)").returnCode());
+        assertEquals(12, tool(in, "  COUNT FROM(IN) SUB(1) EMPTY").returnCode());
     }
 
     @Test
-    @DisplayName("HIGHER は件数の下限を言う (FR-137)")
+    @DisplayName("HIGHER は件数が多すぎるときを言う (FR-137)")
     void higherComparesTheCount() {
         write("IN.DAT", "AAABBB", 3);
 
-        assertEquals(0, tool(new String[] {
+        assertEquals(12, tool(new String[] {
             "//IN       DD   DSN=IN.DAT,DISP=SHR"},
                 "  COUNT FROM(IN) HIGHER(1)").returnCode());
-        assertEquals(12, tool(new String[] {
+        assertEquals(0, tool(new String[] {
             "//IN       DD   DSN=IN.DAT,DISP=SHR"},
                 "  COUNT FROM(IN) HIGHER(5)").returnCode());
     }
@@ -307,12 +319,12 @@ class IcetoolTest {
         JobRunner.Result result = tool(new String[] {
             "//IN       DD   DSN=IN.DAT,DISP=SHR",
             "//LIST     DD   DSN=LIST.TXT,DISP=(NEW,CATLG)"},
-                "  OCCUR FROM(IN) LIST(LIST) ON(1,1,CH)");
+                "  OCCUR FROM(IN) LIST(LIST) ON(1,1,CH) ON(VALCNT)");
 
         assertEquals(0, result.returnCode());
         String listing = read("LIST.TXT");
-        assertTrue(listing.contains("A  3"), listing);
-        assertTrue(listing.contains("B  1"), listing);
+        assertTrue(listing.contains("A" + " ".repeat(16) + "3"), listing);
+        assertTrue(listing.contains("B" + " ".repeat(16) + "1"), listing);
     }
 
     // ---- MODE ----
@@ -325,7 +337,7 @@ class IcetoolTest {
         JobRunner.Result result = tool(new String[] {
             "//IN       DD   DSN=IN.DAT,DISP=SHR",
             "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)"},
-                "  COUNT FROM(IN) EMPTY",
+                "  COUNT FROM(IN) NOTEMPTY",
                 "  COPY FROM(IN) TO(OUT)");
 
         assertEquals(12, result.returnCode());
@@ -343,7 +355,7 @@ class IcetoolTest {
             "//IN       DD   DSN=IN.DAT,DISP=SHR",
             "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)"},
                 "  MODE CONTINUE",
-                "  COUNT FROM(IN) EMPTY",
+                "  COUNT FROM(IN) NOTEMPTY",
                 "  COPY FROM(IN) TO(OUT)");
 
         assertEquals(12, result.returnCode());
@@ -506,30 +518,95 @@ class IcetoolTest {
     }
 
     @Test
-    @DisplayName("VERIFY は文字で書いた数も確かめる (FR-137, 暫定判断 P-047 の解消)")
-    void verifyChecksAFreeFormatToo() {
-        write("IN.DAT", " 12   1X", 4);
+    @DisplayName("VERIFY が見るのは ZD と PD だけで、NOSIGN なら符号を見ない (FR-137)")
+    void verifyTakesOnlyDecimals() {
+        // "12" の最後の 2 は X'F2' である。パックとして読めば数字が F になり、符号も 2 になる
+        write("IN.DAT", "12", 2);
+        String[] in = {"//IN       DD   DSN=IN.DAT,DISP=SHR"};
 
-        JobRunner.Result result = tool(new String[] {
-            "//IN       DD   DSN=IN.DAT,DISP=SHR"},
-                "  VERIFY FROM(IN) ON(1,4,FS)");
-
-        assertEquals(12, result.returnCode());
-        assertTrue(output().contains("RECORD 2 HAS AN INVALID DECIMAL VALUE"), output());
+        assertEquals(12, tool(in, "  VERIFY FROM(IN) ON(1,2,FS)").returnCode());
+        assertEquals(12, tool(in, "  VERIFY FROM(IN) ON(1,2,PD) NOSIGN").returnCode());
+        assertEquals(0, tool(in, "  VERIFY FROM(IN) ON(1,2,ZD)").returnCode());
+        // "a" は X'81' である。数字は 1、符号は 8 で、NOSIGN なら通る
+        write("IN.DAT", "1a", 2);
+        assertEquals(12, tool(in, "  VERIFY FROM(IN) ON(1,2,ZD)").returnCode());
+        assertEquals(0, tool(in, "  VERIFY FROM(IN) ON(1,2,ZD) NOSIGN").returnCode());
     }
 
     @Test
-    @DisplayName("UFF はどんな文字でも読めるので必ず通る (FR-137)")
-    void uffIsAlwaysReadable() {
-        write("IN.DAT", " 12   1X", 4);
+    @DisplayName("SPLICE は既定で最後の 1 本だけを重ねる (FR-137)")
+    void spliceForms() {
+        String in = "AB..A 1 A  2A 3 U...";
+        assertEquals("AB3 ", spliced(in, ""));
+        assertEquals("AB1 AB 2AB3 ", spliced(in, " WITHALL"));
+        assertEquals("AB32", spliced(in, " WITHANY"));
+        assertEquals("AB12", spliced(in, " WITHEACH"));
+        assertEquals("AB..AB3 U...", spliced(in, " KEEPNODUPS KEEPBASE"));
+    }
+
+    private String spliced(String records, String how) {
+        write("IN.DAT", records, 4);
+        discard("OUT.DAT");
+        JobRunner.Result result = tool(new String[] {
+            "//IN       DD   DSN=IN.DAT,DISP=SHR",
+            "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)"},
+                "  SPLICE FROM(IN) TO(OUT) ON(1,1,CH) WITH(3,1) WITH(4,1) -",
+                "   " + how);
+        assertEquals(0, result.returnCode(), output());
+        return read("OUT.DAT");
+    }
+
+    @Test
+    @DisplayName("SELECT は FIRST(n) / FIRSTDUP / LASTDUP と DISCARD を持つ (FR-137)")
+    void selectFormsAndDiscard() {
+        assertEquals("A1B1B2C1/B3", selected("FIRST(2)"));
+        assertEquals("B1/A1B2B3C1", selected("FIRSTDUP"));
+        assertEquals("B3/A1B1B2C1", selected("LASTDUP"));
+        assertEquals("A1C1/B1B2B3", selected("LOWER(2)"));
+    }
+
+    private String selected(String how) {
+        write("IN.DAT", "B1A1B2C1B3", 2);
+        discard("OUT.DAT");
+        discard("REST.DAT");
+        JobRunner.Result result = tool(new String[] {
+            "//IN       DD   DSN=IN.DAT,DISP=SHR",
+            "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)",
+            "//REST     DD   DSN=REST.DAT,DISP=(NEW,CATLG)"},
+                "  SELECT FROM(IN) TO(OUT) DISCARD(REST) ON(1,1,CH) " + how);
+        assertEquals(0, result.returnCode(), output());
+        return read("OUT.DAT") + "/" + read("REST.DAT");
+    }
+
+    @Test
+    @DisplayName("COPY の USING は SORT 文が無くても動く (FR-137)")
+    void copyPassesOptionCopy() {
+        write("IN.DAT", "B2A1B3", 2);
 
         JobRunner.Result result = tool(new String[] {
-            "//IN       DD   DSN=IN.DAT,DISP=SHR"},
-                "  VERIFY FROM(IN) ON(1,4,UFF)");
+            "//IN       DD   DSN=IN.DAT,DISP=SHR",
+            "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)",
+            "//CTL1CNTL DD   *",
+            "  INCLUDE COND=(1,1,CH,EQ,C'B')",
+            "/*"},
+                "  COPY FROM(IN) TO(OUT) USING(CTL1)");
 
-        // 数字だけを拾う形なので、読めないバイトというものが無い
-        assertEquals(0, result.returnCode());
-        assertTrue(output().contains("INVALID DECIMAL VALUES: 0"), output());
+        assertEquals(0, result.returnCode(), output());
+        assertEquals("B2B3", read("OUT.DAT"));
+    }
+
+    @Test
+    @DisplayName("知らない語は読み飛ばさずに断る (FR-137)")
+    void unknownOperandsAreRefused() {
+        write("IN.DAT", "A1", 2);
+
+        JobRunner.Result result = tool(new String[] {
+            "//IN       DD   DSN=IN.DAT,DISP=SHR",
+            "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)"},
+                "  SELECT FROM(IN) TO(OUT) ON(1,1,CH) FIRST USING(CTL1)");
+
+        assertEquals(12, result.returnCode());
+        assertTrue(output().contains("OPERAND IS NOT SUPPORTED YET: USING"), output());
     }
 
     @Test
@@ -648,22 +725,22 @@ class IcetoolTest {
     }
 
     @Test
-    @DisplayName("RRN は番号でレコードを名指す (FR-137)")
+    @DisplayName("RRN は番号か範囲でレコードを名指す (FR-137)")
     void subsetRrnNamesTheRecords() {
         write("IN.DAT", "ABCDE", 1);
 
         JobRunner.Result result = tool(new String[] {
             "//IN       DD   DSN=IN.DAT,DISP=SHR",
             "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)"},
-                "  SUBSET FROM(IN) TO(OUT) RRN(2,4)");
+                "  SUBSET FROM(IN) TO(OUT) RRN(2) RRN(4,*)");
 
         assertEquals(0, result.returnCode());
-        assertEquals("BD", read("OUT.DAT"));
+        assertEquals("BDE", read("OUT.DAT"));
     }
 
     @Test
-    @DisplayName("選び方を書かない SUBSET は誤りである (FR-137)")
-    void subsetNeedsAWayToChoose() {
+    @DisplayName("選び方を書かない SUBSET は全部を選ぶ (FR-137)")
+    void subsetWithoutACriterionTakesAll() {
         write("IN.DAT", "ABCDE", 1);
 
         JobRunner.Result result = tool(new String[] {
@@ -671,8 +748,8 @@ class IcetoolTest {
             "//OUT      DD   DSN=OUT.DAT,DISP=(NEW,CATLG)"},
                 "  SUBSET FROM(IN) TO(OUT) KEEP");
 
-        assertEquals(12, result.returnCode());
-        assertTrue(output().contains("SUBSET NEEDS FIRST, LAST OR RRN"), output());
+        assertEquals(0, result.returnCode());
+        assertEquals("ABCDE", read("OUT.DAT"));
     }
 
     @Test
@@ -706,7 +783,7 @@ class IcetoolTest {
     }
 
     @Test
-    @DisplayName("割り切れない分は埋める (FR-137, 暫定判断 P-047)")
+    @DisplayName("レコードは出力をまたがず、余りは埋まる (FR-137, 暫定判断 P-047)")
     void resizePadsTheLastRecord() {
         write("IN.DAT", "AAABBB", 3);
 
@@ -716,7 +793,7 @@ class IcetoolTest {
                 "  RESIZE FROM(IN) TO(OUT) TOLEN(4)");
 
         assertEquals(0, result.returnCode());
-        assertEquals("AAABBB  ", read("OUT.DAT"));
+        assertEquals("AAA BBB ", read("OUT.DAT"));
     }
 
     @Test

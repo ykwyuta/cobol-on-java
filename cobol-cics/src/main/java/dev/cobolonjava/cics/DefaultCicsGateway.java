@@ -2,6 +2,7 @@ package dev.cobolonjava.cics;
 
 import dev.cobolonjava.runtime.interop.CobolCallResult;
 import dev.cobolonjava.runtime.interop.CobolSession;
+import dev.cobolonjava.runtime.interop.ProgramId;
 import dev.cobolonjava.runtime.interop.Termination;
 import dev.cobolonjava.runtime.program.ProgramNotFoundException;
 import dev.cobolonjava.runtime.storage.DataView;
@@ -34,6 +35,18 @@ public final class DefaultCicsGateway implements CicsGateway {
         this.owner = Thread.currentThread();
     }
 
+    /** LINK levelの状態の持ち主。{@link CicsExecution#bind}が入れる。 */
+    private CicsExecution execution;
+
+    void attach(CicsExecution value) {
+        execution = Objects.requireNonNull(value, "value");
+    }
+
+    /** programがtaskの中にあるか ({@code INQUIRE PROGRAM})。 */
+    boolean programExists(String program) {
+        return session.isProgramResolvable(program);
+    }
+
     @Override
     public CicsCommandOutcome execute(CicsCommand command, CicsTaskContext currentTask) {
         Objects.requireNonNull(command, "command");
@@ -62,30 +75,63 @@ public final class DefaultCicsGateway implements CicsGateway {
         };
     }
 
+    /**
+     * 1つ下のLINK levelでprogramを動かす。
+     *
+     * <p>そのlevelで出した{@code RETURN}はここへ戻り、{@code XCTL}は同じlevelの次のprogramへ移る。
+     * どちらもtaskの外側までは抜けない。LINKのたびに新しいWORKING-STORAGEを使う。
+     */
     private CicsCommandOutcome executeLink(LinkCommand link) {
         definition.validate(link.payload());
         Storage commarea = Storage.copyOf(link.payload().commarea());
-        CobolCallResult result;
+        int callerLength = execution == null ? 0 : execution.enterCommarea(commarea.size());
         try {
-            if (commarea.size() == 0) {
-                result = session.call(link.target().value());
-            } else {
-                DataView argument = commarea.whole();
-                result = session.call(link.target().value(), argument);
+            ProgramId program = link.target();
+            Storage passed = commarea;
+            boolean entered = false;
+            while (true) {
+                try {
+                    if (!session.active(program.value())) {
+                        session.cancel(program.value());
+                    }
+                    CobolCallResult result = passed.size() == 0
+                            ? session.call(program.value())
+                            : session.call(program.value(), passed.whole());
+                    if (result.termination() == Termination.STOP_RUN) {
+                        throw new CicsTaskStateException(
+                                "LINK target ended the execution unit with STOP RUN: " + program.value());
+                    }
+                    break;
+                } catch (ProgramNotFoundException missing) {
+                    if (session.failed() || entered) {
+                        // LINK先へ入ったあとの未解決CALLは、そのprogram自身の実行障害である。
+                        // LINK対象が未登録だったPGMIDERRへ丸めてはならない。
+                        throw missing;
+                    }
+                    return new CicsCommandOutcome(
+                            CicsResponseCode.PGMIDERR, 1, new ContinueControl(link.payload()));
+                } catch (CicsProgramTransfer transfer) {
+                    if (!(transfer.control() instanceof TransferControl control)) {
+                        break;
+                    }
+                    program = control.target();
+                    passed = Storage.copyOf(control.payload().commarea());
+                } catch (CicsAbendExit exit) {
+                    if (execution == null || exit.level() != execution.currentLevel()) {
+                        throw exit;
+                    }
+                    program = exit.program();
+                }
+                entered = true;
+                if (execution != null) {
+                    execution.startProgram(program.value());
+                    execution.enterCommarea(passed.size());
+                }
             }
-        } catch (ProgramNotFoundException missing) {
-            if (session.failed()) {
-                // LINK先へ入ったあとの未解決CALLは、そのprogram自身の実行障害である。
-                // LINK対象が未登録だったPGMIDERRへ丸めてはならない。
-                throw missing;
+        } finally {
+            if (execution != null) {
+                execution.enterCommarea(callerLength);
             }
-            return new CicsCommandOutcome(
-                    CicsResponseCode.PGMIDERR, 1, new ContinueControl(link.payload()));
-        }
-        if (result.termination() == Termination.STOP_RUN) {
-            throw new CicsTaskStateException(
-                    "LINK target ended the execution unit with STOP RUN: "
-                            + link.target().value());
         }
         CicsPayload returned = new CicsPayload(commarea.array(), link.payload().containers());
         return normal(new ContinueControl(returned));

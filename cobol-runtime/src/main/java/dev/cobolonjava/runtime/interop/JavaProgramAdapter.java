@@ -35,7 +35,9 @@ final class JavaProgramAdapter implements CobolProgram {
     @Override
     public void run(Storage storage, ProgramContext context, DataView[] arguments) {
         try {
-            callable.invoke(new JavaCallContext(id, context, loader), List.of(arguments));
+            callable.invoke(new JavaCallContext(id, context, loader),
+                    // OMITTED の引数は null である
+                    java.util.Collections.unmodifiableList(java.util.Arrays.asList(arguments)));
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Exception e) {

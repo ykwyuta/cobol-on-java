@@ -219,7 +219,8 @@ class UtilityTest {
                 "/*");
 
         assertEquals(0, result.returnCode());
-        assertArrayEquals(new byte[] {0x12, 0x34, 0x5C}, raw("OUT.DAT"));
+        // 最後の桁のゾーン (F) がそのまま符号になる。PACK 命令と同じ形である
+        assertArrayEquals(new byte[] {0x12, 0x34, 0x5F}, raw("OUT.DAT"));
     }
 
     @Test
@@ -429,7 +430,56 @@ class UtilityTest {
 
         assertEquals(0, result.returnCode());
         assertEquals("", read("NEW.KSDS"));
-        assertEquals(List.of("recfm=F", "lrecl=120", "codepage=IBM-1047"), sidecar("NEW.KSDS"));
+        assertEquals(List.of("recfm=F", "lrecl=120", "codepage=IBM-1047", "cluster=KSDS,5,0"), sidecar("NEW.KSDS"));
+    }
+
+    @Test
+    @DisplayName("代替索引の経路を通した読みは代替鍵の順で、消すと索引も経路も消える (P-203)")
+    void alternateIndexPathsReadInAlternateKeyOrder() {
+        write("IN.DAT", "A3xB1yC2zD1w", 3);
+        JobRunner.Result built = run(
+                "//J        JOB  (ACCT)",
+                "//STEP1    EXEC PGM=IDCAMS",
+                "//SYSPRINT DD   SYSOUT=*",
+                "//SYSIN    DD   *",
+                "  DEFINE CLUSTER (NAME(B.KSDS) RECORDSIZE(3 3) INDEXED KEYS(1 0))",
+                "  REPRO INDATASET(IN.DAT) OUTDATASET(B.KSDS)",
+                "  DEFINE AIX (NAME(B.AIX) RELATE(B.KSDS) KEYS(1 1) UPGRADE)",
+                "  DEFINE PATH (NAME(B.PATH) PATHENTRY(B.AIX))",
+                "  BLDINDEX INDATASET(B.KSDS) OUTDATASET(B.AIX)",
+                "  REPRO INDATASET(B.PATH) OUTDATASET(OUT.DAT)",
+                "  LISTCAT",
+                "/*",
+                "//STEP2    EXEC PGM=IEBGENER",
+                "//SYSPRINT DD   SYSOUT=*",
+                "//SYSIN    DD   DUMMY",
+                "//SYSUT1   DD   DSN=B.PATH,DISP=SHR",
+                "//SYSUT2   DD   DSN=GEN.DAT,DISP=(NEW,CATLG)");
+        assertEquals(0, built.returnCode(), output());
+        assertEquals("B1yD1wC2zA3x", read("OUT.DAT"));
+        assertEquals("B1yD1wC2zA3x", read("GEN.DAT"));
+        assertEquals("A3xB1yC2zD1w", read("B.KSDS"));
+        assertTrue(output().contains("AIX ----------- B.AIX"), output());
+        assertTrue(output().contains("PATH ---------- B.PATH"), output());
+
+        JobRunner.Result unique = run(
+                "//J        JOB  (ACCT)",
+                "//STEP1    EXEC PGM=IDCAMS",
+                "//SYSPRINT DD   SYSOUT=*",
+                "//SYSIN    DD   *",
+                "  DEFINE AIX (NAME(B.UNQ) RELATE(B.KSDS) KEYS(1 1) UNIQUEKEY)",
+                "  BLDINDEX INDATASET(B.KSDS) OUTDATASET(B.UNQ)",
+                "/*",
+                "//STEP2    EXEC PGM=IDCAMS",
+                "//SYSPRINT DD   SYSOUT=*",
+                "//SYSIN    DD   *",
+                "  DELETE B.KSDS CLUSTER",
+                "/*");
+        assertEquals(8, unique.step("STEP1").returnCode(), output());
+        assertEquals(0, unique.step("STEP2").returnCode(), output());
+        for (String gone : List.of("B.KSDS", "B.AIX", "B.PATH", "B.UNQ")) {
+            assertFalse(Files.exists(directory.resolve(gone)), gone);
+        }
     }
 
     @Test
@@ -516,5 +566,81 @@ class UtilityTest {
         // 1 回目は消すものがないので 8 になるが、作るほうは通る
         assertEquals(8, result.returnCode());
         assertTrue(Files.exists(directory.resolve("WORK.KSDS")));
+    }
+
+    // ---- IDCAMS の条件と VSAM ----
+
+    private JobRunner.Result idcams(String... control) {
+        String[] cards = new String[4 + control.length];
+        cards[0] = "//J        JOB  (ACCT)";
+        cards[1] = "//STEP1    EXEC PGM=IDCAMS";
+        cards[2] = "//SYSPRINT DD   SYSOUT=*";
+        cards[3] = "//SYSIN    DD   *";
+        System.arraycopy(control, 0, cards, 4, control.length);
+        return run(cards);
+    }
+
+    @Test
+    @DisplayName("IDCAMS の IF / ELSE / DO / SET は条件コードで動きを変える (FR-137)")
+    void idcamsModalCommands() {
+        assertEquals(0, idcams(
+                "  DELETE NOSUCH.DAT        /* may be absent */",
+                "  IF LASTCC = 8 THEN -",
+                "    SET MAXCC = 0").returnCode());
+        assertEquals(4, idcams(
+                "  DELETE NOSUCH.DAT",
+                "  IF MAXCC LE 4 THEN DO",
+                "    SET MAXCC = 12",
+                "  END",
+                "  ELSE DO",
+                "    IF LASTCC GT 4 THEN SET MAXCC = 2",
+                "    ELSE SET MAXCC = 16",
+                "    SET LASTCC = 0",
+                "  END",
+                "  IF LASTCC EQ 0 THEN SET MAXCC = 4").returnCode());
+    }
+
+    @Test
+    @DisplayName("REPRO は KSDS へ足し込み、鍵の重なりを断る (FR-137)")
+    void reproMergesIntoAKeyedCluster() {
+        write("ONE.DAT", "C1A1", 2);
+        write("TWO.DAT", "B2C2", 2);
+
+        JobRunner.Result result = idcams(
+                "  DEF CL (NAME(K.DAT) KEYS(1 0) RECSZ(2 2))",
+                "  REPRO IDS(ONE.DAT) ODS(K.DAT)",
+                "  REPRO INDATASET(TWO.DAT) OUTDATASET(K.DAT)");
+        assertEquals(8, result.returnCode(), output());
+        assertEquals("A1B2C1", read("K.DAT"));
+
+        assertEquals(0, idcams(
+                "  REPRO INDATASET(TWO.DAT) OUTDATASET(K.DAT) REPLACE").returnCode());
+        assertEquals("A1B2C2", read("K.DAT"));
+    }
+
+    @Test
+    @DisplayName("PRINT と SKIP / COUNT (FR-137)")
+    void printShowsTheRecords() {
+        write("IN.DAT", "A1B2C3", 2);
+
+        assertEquals(0, idcams(
+                "  PRINT INDATASET(IN.DAT) CHARACTER SKIP(1) COUNT(1)",
+                "  PRINT INDATASET(IN.DAT) HEX COUNT(1)").returnCode());
+        assertTrue(output().contains("RECORD 1: B2"), output());
+        assertTrue(output().contains("RECORD 1: C1F1"), output());
+    }
+
+    @Test
+    @DisplayName("DISP の状態を省けば NEW である (FR-133)")
+    void anOmittedStatusIsNew() {
+        write("IN.DAT", "A1", 2);
+
+        assertEquals(0, run(
+                "//J        JOB  (ACCT)",
+                "//STEP1    EXEC PGM=ICEGENER",
+                "//SYSUT1   DD   DSN=IN.DAT,DISP=SHR",
+                "//SYSUT2   DD   DSN=OUT.DAT,DISP=(,CATLG)",
+                "//SYSPRINT DD   SYSOUT=*").returnCode());
+        assertEquals("A1", read("OUT.DAT"));
     }
 }

@@ -16,6 +16,34 @@ public sealed interface SqlValueDescriptor {
         }
     }
 
+    /** VARCHAR の群。先頭 2 byte が長さ、残りが文字。 */
+    record VariableCharacter(CodePage codePage) implements SqlValueDescriptor {
+        public VariableCharacter {
+            Objects.requireNonNull(codePage, "codePage");
+        }
+    }
+
+    /** {@code USAGE NATIONAL}。UTF-16BE の固定長。 */
+    record NationalCharacter() implements SqlValueDescriptor {
+    }
+
+    /** {@code USAGE DISPLAY-1}。シフト文字を持たない 2 byte 文字の固定長。 */
+    record GraphicCharacter(CodePage codePage) implements SqlValueDescriptor {
+        public GraphicCharacter {
+            Objects.requireNonNull(codePage, "codePage");
+        }
+    }
+
+    /** {@code COMP-1} (4 byte) と {@code COMP-2} (8 byte)。長さは host variable から得る。 */
+    record FloatingPoint() implements SqlValueDescriptor {
+    }
+
+    /** JDBC で文字列として渡すか。 */
+    default boolean isCharacter() {
+        return this instanceof FixedCharacter || this instanceof VariableCharacter
+                || this instanceof NationalCharacter || this instanceof GraphicCharacter;
+    }
+
     /** COMP-3。 */
     record PackedDecimal(int digits, int scale, boolean signed)
             implements SqlValueDescriptor {

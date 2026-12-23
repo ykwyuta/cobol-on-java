@@ -228,8 +228,8 @@ COBOL のプリプロセッサと構文解析の分け方と同じ考え方で�
 ### 知らない書き方は誤りにする
 
 JCL の全機能を再現するのは目標ではない。しかし<b>読み飛ばしてはならない</b> (要件 FR-131)。
-`JCLLIB` / `OUTPUT` / `ABENDCC` / `UNIT` / `SPACE` などは、いまは誤りとして報告する
-(暫定判断 P-046)。
+`OUTPUT` / `DCB` / `RECFM` / `LRECL` / `BLKSIZE` などは、いまは誤りとして報告する
+(暫定判断 P-046)。`UNIT` は受けて使わない。どの装置へ置いても、ファイルとしては同じだからである。
 
 ## ユーティリティは普通のプログラムである (FR-137)
 
@@ -244,10 +244,10 @@ JCL の全機能を再現するのは目標ではない。しかし<b>読み飛�
 | `IEFBR14` | 何もしない。`DISP` を効かせるためのものであり、いまは本当に何も起きない |
 | `IEBGENER` | `SYSUT1` を `SYSUT2` へ写す。`GENERATE` / `RECORD` で組み替えながら写せる |
 | `IEBCOPY` | ライブラリのメンバを写す。`COPY` / `COPYGRP` / `SELECT` / `EXCLUDE` / 名前替え / 置き換え / 圧縮 |
-| `IDCAMS` | `REPRO` / `DELETE` / `DEFINE CLUSTER` / `DEFINE GDG` / `LISTCAT` |
+| `IDCAMS` | `REPRO` / `PRINT` / `DELETE` / `DEFINE CLUSTER` / `DEFINE GDG` / `LISTCAT` / `BLDINDEX` / `VERIFY` と、`IF` / `ELSE` / `DO` / `SET MAXCC` |
 | `SORT` | 整列と合併。`INCLUDE` / `OMIT` / `SUM` / `INREC` / `OUTREC` / `OUTFIL` (振り分け・見出し・末尾・分割。別名 `DFSORT` / `ICEMAN` / `SYNCSORT`) |
 | `ICETOOL` | 操作の並び。`COPY` / `SORT` / `MERGE` / `COUNT` / `STATS` / `RANGE` / `UNIQUE` / `VERIFY` / `SELECT` / `SPLICE` / `SUBSET` / `RESIZE` / `DISPLAY` / `OCCUR` / `MODE` |
-| `IKJEFT01` | バッチの TSO。`LISTDS` と、メンバへの `RENAME` (`ALIAS` を含む) / `DELETE` (暫定判断 P-058。別名 `IKJEFT1A` / `IKJEFT1B`) |
+| `IKJEFT01` | バッチの TSO。`CALL`、`DSN` の `RUN PROGRAM`、`LISTDS`、`LISTCAT`、`ALLOCATE` / `FREE`、`RENAME` (`ALIAS` を含む) / `DELETE` (暫定判断 P-058。別名 `IKJEFT1A` / `IKJEFT1B`) |
 
 ### バイトのまま写す
 
@@ -1018,6 +1018,52 @@ STORAGE FOR PAYCHK:
 
 中身はホストの `CEEDUMP` が持つものに揃えたが、並べ方と字面は真似ていない。真似ると、
 <b>本物と見分けがつかないものが出てきて、既存の解析道具が誤って読む</b> (暫定判断 P-051)。
+
+## 翻訳と結合もステップである (暫定判断 P-204)
+
+翻訳はふつう build で済ませるが、原文からデータセットへ翻訳して続けて動かすジョブも流せるようにした。
+IBM の手続き (`IGYWCLG` など) をそのまま使うときは、`STEPLIB` や `SYSLIB` が名指す製品のライブラリ
+(`SIGYCOMP`、`SCEELKED`) を空のディレクトリとして置く。`DCB=` を書いた DD は断るので外す。
+
+| 名前 | すること |
+| --- | --- |
+| `IGYCRCTL` | COBOL の翻訳。`cobol-compiler` が差し込む |
+| `IBMZPLI` / `IEL1AA` / `IEL0AA` | PL/I の翻訳。`pli-compiler` が差し込む |
+| `ASMA90` / `ASMAHL` / `IEV90` | HLASM の組み立て。`SYSPARM` が効く。`hlasm-assembler` が差し込む |
+| `IEWL` / `IEWBLINK` / `HEWL` ほか | 結合。`INCLUDE` / `ENTRY` / `ALIAS` / `NAME`、`SYSLIB` からの自動の取り込み |
+
+翻訳系は `SystemProgramProvider` で差し込むので、起動するときの classpath に無ければ `S806` になる。
+復帰コードは、誤りが 12、警告だけが 4、`SYSIN` が無ければ 16 である。
+
+`SYSLIN` と `SYSLMOD` に置くのは、翻訳したクラスを束ねた `LoadModule` である。<b>ホストのオブジェクトデッキや
+ロードモジュールとは互換性が無い</b>。長さを 80 の倍数に揃えてあり、`DISP=MOD` で足しても制御文と並べても読める。
+
+`STEPLIB` (無ければ `JOBLIB`) のライブラリは、起動時に渡されたクラスの置き場より先に探す。メンバの名前と
+`PROGRAM-ID` は違ってよい。モジュールが抱えている副プログラムは、ライブラリの同じ名前のものより先に使う。
+
+JCL の側では、`JOBLIB`、`DDNAME=`、`PGM=*.ステップ.DD`、`DSN=*.ステップ.DD`、`&&名前(メンバ)`、
+手続きの `PARM.ステップ=` と `COND.ステップ=` を受ける。ライブラリの連結は、1 つのファイルにつながず段のまま渡す。
+
+## ジョブから Db2 を使う (暫定判断 P-205)
+
+`cobol-db2-jdbc` が、接続先を次のどちらかで受けて、ステップの `EXEC SQL` と付属プログラムへ渡す
+(`StepServiceProvider`)。プロパティが勝つ。JDBC ドライバは classpath に置く。
+
+| システムプロパティ | 環境変数 |
+| --- | --- |
+| `cobol.db2.url` | `COBOL_DB2_URL` |
+| `cobol.db2.user` | `COBOL_DB2_USER` |
+| `cobol.db2.password` | `COBOL_DB2_PASSWORD` |
+
+接続するのは最初の SQL のときである。プログラムが正常に終われば確定し、異常終了すれば戻す。1 つのステップで
+`RUN PROGRAM` を何本書いても、1 本ごとに確定する。
+
+| 名前 | すること |
+| --- | --- |
+| `DSNTEP2` / `DSNTEP4` | `SYSIN` の SQL を順に行い、結果を表にして書く |
+| `DSNTIAD` | 同じ。問合せは受けない |
+| `DSNTIAUL` | 問合せの行を内部形式で `SYSREC00` から書き、`SYSPUNCH` へ LOAD 文を書く |
+| `DSNUTILB` | LOAD だけ。位置で切るレコードと `FORMAT DELIMITED` |
 
 ## 起動
 

@@ -87,6 +87,42 @@ class SpringManagedSqlExecutorTest {
     }
 
     @Test
+    @DisplayName("queryはSpring UOWの中で列の形と行を返し、describeだけなら実行しない (P-202)")
+    void queriesInsideTheSpringUnitOfWork() {
+        DataSource dataSource = dataSource();
+        JdbcTemplate jdbc = prepare(dataSource);
+        List<dev.cobolonjava.db2.SqlColumn> columns = new java.util.ArrayList<>();
+        List<List<Object>> rows = new java.util.ArrayList<>();
+        dev.cobolonjava.db2.SqlRowSink sink = new dev.cobolonjava.db2.SqlRowSink() {
+            @Override
+            public void columns(List<dev.cobolonjava.db2.SqlColumn> found) {
+                columns.clear();
+                columns.addAll(found);
+            }
+
+            @Override
+            public void row(List<Object> values) {
+                rows.add(values);
+            }
+        };
+        try (CobolSession session = session();
+                Db2TaskRuntime task = new Db2TaskRuntime(options(), port(dataSource),
+                        new SpringManagedSqlExecutor(dataSource))) {
+            String insert = "insert into account(id, name, amount) values (1, 'ALICE', 1.25)";
+            assertEquals(0, task.query(insert, true, sink, session).sqlCode());
+            assertEquals(1, task.query(insert, false, sink, session).rowCount());
+            assertEquals(List.of(), columns);
+            assertEquals(1, task.query("select id, amount from account", false, sink, session).rowCount());
+            assertEquals(List.of("ID", "AMOUNT"),
+                    columns.stream().map(dev.cobolonjava.db2.SqlColumn::name).toList());
+            assertEquals(new BigDecimal("1.25"), rows.get(0).get(1));
+            task.rollback(new RollbackReason(RollbackReason.Kind.EXPLICIT, "TEST"));
+            task.complete();
+        }
+        assertEquals(0, jdbc.queryForObject("select count(*) from account", Integer.class));
+    }
+
+    @Test
     @DisplayName("executor更新はtask rollbackで取り消される")
     void participatesInSpringRollback() {
         DataSource dataSource = dataSource();
@@ -184,13 +220,13 @@ class SpringManagedSqlExecutorTest {
         try (CobolSession session = session();
                 Db2TaskRuntime task = new Db2TaskRuntime(options(), port(dataSource),
                         new SpringManagedSqlExecutor(dataSource))) {
-            assertThrows(ArithmeticException.class, () -> task.execute(
+            assertEquals(-304, task.execute(
                     plan("LOSS", SqlOperation.SELECT_ONE,
                             "select 'OK', cast(1234 as decimal(4,0))"),
                     new SqlBindings(List.of(outputText(text),
                             new SqlHostVariable(tooSmall, SqlBindingMode.OUTPUT,
                                     new SqlValueDescriptor.PackedDecimal(3, 0, true), null))),
-                    session));
+                    session).sqlCode());
         }
 
         assertArrayEquals(CodePages.IBM_1047.encode("KEEP"), text.toByteArray());
@@ -296,14 +332,13 @@ class SpringManagedSqlExecutorTest {
 
             assertEquals(0, task.execute(cursorPlan("CLOSE-C1", SqlOperation.CLOSE_CURSOR,
                     "CLOSE C1", "C1"), SqlBindings.NONE, session).sqlCode());
-            assertThrows(IllegalStateException.class,
-                    () -> task.execute(cursorPlan("FETCH-C1", SqlOperation.FETCH_CURSOR,
-                            "FETCH C1", "C1"), outputs, session));
+            assertEquals(-501, task.execute(cursorPlan("FETCH-C1", SqlOperation.FETCH_CURSOR,
+                            "FETCH C1", "C1"), outputs, session).sqlCode());
         }
     }
 
     @Test
-    @DisplayName("commitで非hold cursorを閉じ次UOWからのFETCHを拒否する")
+    @DisplayName("commitで非hold cursorを閉じ次UOWからのFETCHを-501にする")
     void closesCursorAtCommitBoundary() {
         DataSource dataSource = dataSource();
         JdbcTemplate jdbc = prepare(dataSource);
@@ -316,11 +351,32 @@ class SpringManagedSqlExecutorTest {
                     "select name from account", "C2"), SqlBindings.NONE, session);
             task.commit();
 
-            assertThrows(IllegalStateException.class,
-                    () -> task.execute(cursorPlan("FETCH-C2", SqlOperation.FETCH_CURSOR,
+            assertEquals(-501, task.execute(cursorPlan("FETCH-C2", SqlOperation.FETCH_CURSOR,
                                     "FETCH C2", "C2"),
-                            new SqlBindings(List.of(outputText(name))), session));
+                            new SqlBindings(List.of(outputText(name))), session).sqlCode());
         }
+    }
+
+    @Test
+    @DisplayName("列の過不足、切り詰め、二重のOPENをSQLCAの規則で報せる")
+    void reportsAssignmentWarnings() {
+        DataSource dataSource = dataSource();
+        prepare(dataSource);
+        DataView text = view(CodePages.IBM_1047.encode("KEEP"));
+        try (CobolSession session = session();
+                Db2TaskRuntime task = new Db2TaskRuntime(options(), port(dataSource),
+                        new SpringManagedSqlExecutor(dataSource))) {
+            var outcome = task.execute(plan("LONG", SqlOperation.SELECT_ONE, "select 'ABCDEF', 1"),
+                    new SqlBindings(List.of(outputText(text))), session);
+            assertEquals(0, outcome.sqlCode());
+            assertEquals("01004", outcome.sqlState());
+            assertEquals(List.of("SQLWARN3", "SQLWARN1"),
+                    outcome.diagnostics().stream().map(d -> d.messageId()).toList());
+            SqlPlan open = cursorPlan("OPEN-C9", SqlOperation.OPEN_CURSOR, "select 1", "C9");
+            assertEquals(0, task.execute(open, SqlBindings.NONE, session).sqlCode());
+            assertEquals(-502, task.execute(open, SqlBindings.NONE, session).sqlCode());
+        }
+        assertArrayEquals(CodePages.IBM_1047.encode("ABCD"), text.toByteArray());
     }
 
     @Test

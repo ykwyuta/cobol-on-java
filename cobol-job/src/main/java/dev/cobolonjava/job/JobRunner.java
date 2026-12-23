@@ -10,9 +10,13 @@ import dev.cobolonjava.runtime.file.DataSetAttributes;
 import dev.cobolonjava.runtime.file.DataSetCatalog;
 import dev.cobolonjava.runtime.file.RecordFormat;
 import dev.cobolonjava.job.utility.SystemPrograms;
+import dev.cobolonjava.job.utility.Ikjeft01;
 import dev.cobolonjava.job.utility.Utilities;
 import dev.cobolonjava.runtime.interop.ProgramParameter;
 import dev.cobolonjava.runtime.interop.ProgramSignature;
+import dev.cobolonjava.runtime.interop.LoadLibrary;
+import dev.cobolonjava.runtime.interop.RuntimeServices;
+import dev.cobolonjava.runtime.interop.StepServiceProvider;
 import dev.cobolonjava.runtime.program.CobolProgram;
 import dev.cobolonjava.runtime.program.ProgramContext;
 import dev.cobolonjava.runtime.storage.DataView;
@@ -288,6 +292,22 @@ public final class JobRunner {
             context = context.withOutput(new DisplaySink(allocation.catalog().resolve(SYSOUT),
                     context.outputCharset(), codePage));
         }
+        ClassLoader programs = programsOf(step, allocation.catalog());
+        if (programs instanceof LoadLibrary library) {
+            context = context.withProgramResolver(library.resolver(
+                    dev.cobolonjava.runtime.interop.LegacyClassNameResolver.INSTANCE));
+        }
+        List<StepServiceProvider.StepService> services = new ArrayList<>();
+        RuntimeServices.Builder registered = RuntimeServices.builder();
+        for (StepServiceProvider provider : java.util.ServiceLoader.load(StepServiceProvider.class, loader)) {
+            StepServiceProvider.StepService service = provider.open();
+            if (service != null) {
+                service.register(registered);
+                services.add(service);
+            }
+        }
+        context = context.withServices(registered.build());
+        // 覚え書きの細かさは写しに引き継がれないので、文脈が決まってから言う
         context.setDumpLevel(dumpLevelOf(allocation.catalog()));
         String failure = null;
         AbendCode code = null;
@@ -295,21 +315,13 @@ public final class JobRunner {
         try {
             // ユーティリティは翻訳された資産ではない。名前で先に引き当てる (要件 FR-137)
             CobolProgram utility = Utilities.find(step.program());
-            if (utility == null) {
-                // 別のモジュールが差し込んだシステムのプログラム (IMS の DFSRRC00 等)
-                utility = SystemPrograms.find(step.program(), loader);
+            if (utility instanceof Ikjeft01 tso) {
+                tso.launching((called, name, parm) -> launch(called, programs, services, name, parm));
             }
             if (utility != null) {
-                utility.runFresh(context, arguments(step));
+                utility.runFresh(context, arguments(step.parm()));
             } else {
-                ProgramContext.Loaded loaded = context.resolve(step.program(), loader);
-                String parm = step.parm();
-                if (loaded.program().acceptsCobolBatchOptions()) {
-                    parm = dev.cobolonjava.runtime.program.BatchParm.applyRuntimeOptions(parm, context);
-                }
-                DataView[] programArguments = parmFor(step, parm, loaded.signature());
-                loaded.validateArguments(programArguments);
-                loaded.program().runFresh(context, programArguments);
+                launch(context, programs, services, step.program(), step.parm());
             }
         } catch (RuntimeException e) {
             // 実行を抜けた例外は異常終了である。コードは条件そのものが名乗る (要件 FR-141)
@@ -337,6 +349,54 @@ public final class JobRunner {
         int returnCode = context.returnCode();
         state.completed(step.name(), returnCode);
         return new StepOutcome(step.name(), Status.EXECUTED, returnCode, null);
+    }
+
+    /**
+     * ステップがプログラムを引く先 (設計 90 §13、暫定判断 P-204)。
+     *
+     * <p>{@code STEPLIB} があれば {@code JOBLIB} は見ない。どちらも無ければ、起動時に渡された置き場だけである。
+     */
+    private ClassLoader programsOf(Step step, DataSetCatalog catalog) {
+        String library = catalog.isAssigned("STEPLIB") ? "STEPLIB" : "JOBLIB";
+        List<Path> libraries = catalog.isAssigned(library) ? catalog.parts(library) : List.of();
+        Map<String, Path> direct = catalog.isAssigned(Step.PROGRAM_DD)
+                ? Map.of(step.program(), catalog.resolve(Step.PROGRAM_DD)) : Map.of();
+        return libraries.isEmpty() && direct.isEmpty() ? loader : new LoadLibrary(libraries, direct, loader);
+    }
+
+    /** 翻訳したプログラムを呼ぶ。{@code PGM=} と、TSO の {@code CALL} / {@code RUN} が通る。 */
+    private void launch(ProgramContext context, ClassLoader programs,
+                        List<StepServiceProvider.StepService> services, String program, String written) {
+        try {
+            launch(context, programs, program, written);
+        } catch (RuntimeException | Error abended) {
+            for (StepServiceProvider.StepService service : services) {
+                try {
+                    service.programEnded(true);
+                } catch (RuntimeException cleanup) {
+                    abended.addSuppressed(cleanup);
+                }
+            }
+            throw abended;
+        }
+        services.forEach(service -> service.programEnded(false));
+    }
+
+    private void launch(ProgramContext context, ClassLoader programs, String program, String written) {
+        // 別のモジュールが差し込んだシステムのプログラム (IMS の DFSRRC00、Db2 の DSNTEP2 等)
+        CobolProgram system = SystemPrograms.find(program, programs);
+        if (system != null) {
+            system.runFresh(context, arguments(written));
+            return;
+        }
+        ProgramContext.Loaded loaded = context.resolve(program, programs);
+        String parm = written;
+        if (loaded.program().acceptsCobolBatchOptions()) {
+            parm = dev.cobolonjava.runtime.program.BatchParm.applyRuntimeOptions(parm, context);
+        }
+        DataView[] programArguments = parmFor(written, parm, loaded.signature());
+        loaded.validateArguments(programArguments);
+        loaded.program().runFresh(context, programArguments);
     }
 
     /** {@code ACCEPT} が読む DD 名。 */
@@ -583,10 +643,13 @@ public final class JobRunner {
                 // 置き場を決めるのはここである。ジョブが場所を知らないので、
                 // 同じジョブを同時に流しても互いの作業ファイルを踏まない
                 createDirectory(temporary);
-                Path path = temporary.resolve(target.name());
-                allocateTemporary(name, path, target.disposition());
-                dataSets.add(new Held(null, path, target.disposition(), true));
+                Path path = temporaryPath(temporary, target.name());
+                dataSets.add(new Held(null, allocateTemporary(name, temporary, target.name(),
+                        assignment.directoryBlocks(), target.disposition()), target.disposition(), true));
                 catalog.assign(name, path);
+                if (!path.getParent().equals(temporary)) {
+                    catalog.memberOfLibrary(name);
+                }
                 if (target.disposition().status() == Disposition.Status.MOD) {
                     catalog.appendTo(name);
                 }
@@ -622,18 +685,20 @@ public final class JobRunner {
                         parts.add(place.path());
                     } else if (part instanceof DdTarget.Temporary held) {
                         createDirectory(temporary);
-                        Path path = temporary.resolve(held.name());
-                        allocateTemporary(name, path, held.disposition());
-                        dataSets.add(new Held(null, path, held.disposition(), true));
-                        parts.add(path);
+                        dataSets.add(new Held(null, allocateTemporary(name, temporary, held.name(), 0,
+                                held.disposition()), held.disposition(), true));
+                        parts.add(temporaryPath(temporary, held.name()));
                     } else {
                         parts.add(null);
                     }
                 }
                 Path joined = stepWork.resolve(name + ".concat");
-                writeBytes(joined, concatenate(target.parts(), parts, name));
+                // ライブラリの連結は 1 つのファイルにならない。各段だけを目録へ渡す
+                boolean libraries = parts.stream().anyMatch(part -> part != null && Files.isDirectory(part));
+                writeBytes(joined, libraries ? new byte[0] : concatenate(target.parts(), parts, name));
                 copyAttributes(parts, joined);
                 catalog.assign(name, joined);
+                catalog.concatenated(name, separately(target.parts(), parts, stepWork, name));
             }
         }
         return List.of();
@@ -759,8 +824,45 @@ public final class JobRunner {
         system.uncatalog(target.name());
     }
 
-    /** 一時データセットを割り当てる。目録には載らないので、あるかどうかだけを見る。 */
-    private void allocateTemporary(String ddName, Path path, Disposition disposition) {
+    /** 連結の各段をファイルとして持つ。ジョブに埋め込んだ行は、覚え書きをつけて書き出す。 */
+    private List<Path> separately(List<DdTarget> targets, List<Path> parts, Path stepWork, String name) {
+        List<Path> out = new ArrayList<>();
+        for (int i = 0; i < parts.size(); i++) {
+            Path part = parts.get(i);
+            if (part == null) {
+                part = stepWork.resolve(name + "." + i + ".inline");
+                writeBytes(part, targets.get(i) instanceof DdTarget.Inline inline ? inline.data() : new byte[0]);
+                new DataSetAttributes(RecordFormat.LINE, 80, codePage).write(part);
+            }
+            out.add(part);
+        }
+        return out;
+    }
+
+    /** {@code &&名前(メンバ)} なら、名前の入れ物の下のメンバ。 */
+    private static Path temporaryPath(Path temporary, String name) {
+        int open = name.indexOf('(');
+        return open > 0 && name.endsWith(")")
+                ? temporary.resolve(name.substring(0, open)).resolve(
+                        name.substring(open + 1, name.length() - 1).toUpperCase(java.util.Locale.ROOT))
+                : temporary.resolve(name);
+    }
+
+    /**
+     * 一時データセットを割り当てる。目録には載らないので、あるかどうかだけを見る。
+     *
+     * @return データセットそのものの場所。メンバを指していればライブラリである
+     */
+    private Path allocateTemporary(String ddName, Path temporary, String name, int directoryBlocks,
+                                   Disposition disposition) {
+        Path member = temporaryPath(temporary, name);
+        boolean library = directoryBlocks > 0 || !member.getParent().equals(temporary);
+        Path path = member.getParent().equals(temporary) ? member : member.getParent();
+        allocateTemporary(ddName, path, library, disposition);
+        return path;
+    }
+
+    private void allocateTemporary(String ddName, Path path, boolean library, Disposition disposition) {
         boolean exists = Files.exists(path);
         switch (disposition.status()) {
             case NEW -> {
@@ -768,7 +870,7 @@ public final class JobRunner {
                     throw new AllocationFailure("IEF344I " + ddName
                             + " - DUPLICATE NAME ON DIRECT ACCESS: " + path.getFileName());
                 }
-                writeBytes(path, new byte[0]);
+                createTemporary(path, library);
             }
             case OLD, SHR -> {
                 if (!exists) {
@@ -778,12 +880,20 @@ public final class JobRunner {
             }
             case MOD -> {
                 if (!exists) {
-                    writeBytes(path, new byte[0]);
+                    createTemporary(path, library);
                 }
             }
             case ANY -> {
                 // 状態を言っていない。確かめることも作ることもない
             }
+        }
+    }
+
+    private static void createTemporary(Path path, boolean library) {
+        if (library) {
+            createDirectory(path);
+        } else {
+            writeBytes(path, new byte[0]);
         }
     }
 
@@ -953,6 +1063,10 @@ public final class JobRunner {
 
     private static byte[] readBytes(Path path) {
         try {
+            if (DataSetAttributes.clusterOf(path).startsWith(
+                    dev.cobolonjava.runtime.file.AlternateIndexPath.PATH)) {
+                return dev.cobolonjava.runtime.file.AlternateIndexPath.bytes(path);
+            }
             return Files.isReadable(path) ? Files.readAllBytes(path) : new byte[0];
         } catch (IOException e) {
             throw new UncheckedIOException("cannot read " + path, e);
@@ -1012,9 +1126,9 @@ public final class JobRunner {
      * <p>いまは、連絡節の 1 つ目が宣言した長さまで領域を取り、頭に長さと PARM を置く。残りは
      * 空白である (ホストでは不定)。{@code USING} を書かないプログラムには何も渡さない。
      */
-    private DataView[] parmFor(Step step, String parm, ProgramSignature signature) {
+    private DataView[] parmFor(String written, String parm, ProgramSignature signature) {
         if (signature == null) {
-            return arguments(step);
+            return arguments(written);
         }
         List<ProgramParameter> parameters = signature.parameters();
         if (parameters.isEmpty()) {
@@ -1031,11 +1145,11 @@ public final class JobRunner {
         return new DataView[] {storage.whole()};
     }
 
-    private DataView[] arguments(Step step) {
-        if (step.parm() == null) {
+    private DataView[] arguments(String parm) {
+        if (parm == null) {
             return new DataView[0];
         }
-        byte[] text = codePage.encode(step.parm());
+        byte[] text = codePage.encode(parm);
         Storage storage = Storage.allocate(text.length + 2);
         storage.view(0, 2).setBytes(new byte[] {
             (byte) (text.length >> 8), (byte) text.length,

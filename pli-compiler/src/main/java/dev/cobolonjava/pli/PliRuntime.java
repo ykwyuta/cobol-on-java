@@ -5120,23 +5120,10 @@ public final class PliRuntime {
                     if (!(arguments.get(0) instanceof PointerValue pointer)) {
                         throw new PliExecutionException(name + " needs a POINTER");
                     }
-                    // POINTER の値は位置ごとに振った番号であり、番地の算術は効かない (P-150)。
-                    // 番号が指す記憶域の中で位置を進め、その位置の番号を求める
-                    AddressSpace.Location location = AddressSpace.of(context)
-                            .locate(pointer.address());
-                    boolean subtract = name.endsWith("SUBTRACT");
+                    // 実行単位の番地の空間では、記憶域の中の位置の差がそのまま番地の差になる (P-150)
                     long displacement = number(arguments.get(1)).longValue();
-                    if (subtract) displacement = -displacement;
-                    if (location == null && subtract) {
-                        yield new PointerValue((int) (pointer.address() + displacement));
-                    }
-                    long offset = location == null ? -1 : location.offset() + displacement;
-                    if (location == null || offset < 0 || offset > location.storage().size()) {
-                        throw new PliExecutionException(name + " leaves the storage the POINTER"
-                                + " points into; addresses outside it are not modelled (P-150)");
-                    }
-                    yield new PointerValue(AddressSpace.of(context)
-                            .addressOf(location.storage(), (int) offset));
+                    yield new PointerValue((int) (name.endsWith("SUBTRACT")
+                            ? pointer.address() - displacement : pointer.address() + displacement));
                 }
                 case "OFFSETVALUE" -> fixedBinary31(number(arguments.getFirst()).intValue());
                 case "OFFSETADD" -> fixedBinary31(number(arguments.getFirst()).intValue()
@@ -6268,20 +6255,14 @@ public final class PliRuntime {
             };
         }
 
-        /** POINTERDIFF(p, q): 同じ記憶域の中の 2 つの位置の差 (LRM "POINTERDIFF")。 */
+        /** POINTERDIFF(p, q): 2 つの番地の差 (LRM "POINTERDIFF")。 */
         private Object pointerDifference(List<PliSyntax.Expr> arguments, Env env) {
             Object p = value(arguments.get(0), env);
             Object q = value(arguments.get(1), env);
             if (!(p instanceof PointerValue left) || !(q instanceof PointerValue right)) {
                 throw new PliExecutionException("POINTERDIFF needs two pointers");
             }
-            AddressSpace.Location a = AddressSpace.of(context).locate(left.address());
-            AddressSpace.Location b = AddressSpace.of(context).locate(right.address());
-            if (a == null || b == null || a.storage() != b.storage()) {
-                throw new PliExecutionException("POINTERDIFF needs two pointers into the same"
-                        + " storage; addresses across storages are not modelled (P-150)");
-            }
-            return fixedBinary31(a.offset() - b.offset());
+            return fixedBinary31(left.address() - right.address());
         }
 
         private FixedValue codepage() {

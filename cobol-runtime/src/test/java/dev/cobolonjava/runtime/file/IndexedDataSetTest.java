@@ -73,6 +73,56 @@ class IndexedDataSetTest {
     }
 
     @Test
+    @DisplayName("経路を開くと代替鍵が主鍵になり、基本クラスターの書き込みは代替索引の一意性に従う (P-203)")
+    void pathsUseTheAlternateKeyAsThePrimeKey() throws IOException {
+        seeded("K.DAT");
+        Files.createFile(directory.resolve("K.AIX"));
+        Files.createFile(directory.resolve("K.PATH"));
+        LAYOUT.withCluster("KSDS,3,0,K.AIX").write(directory.resolve("K.DAT"));
+        LAYOUT.withCluster("AIX,2,3,N,K.DAT").write(directory.resolve("K.AIX"));
+        LAYOUT.withCluster("PATH,K.AIX").write(directory.resolve("K.PATH"));
+        IndexedDataSet.Key alternate = new IndexedDataSet.Key(3, 2, false);
+        IndexedDataSet path = new IndexedDataSet(directory.resolve("K.PATH"), LAYOUT, alternate, List.of());
+
+        assertEquals("00", path.open(OpenMode.IO, false));
+        byte[] into = area();
+        assertEquals("02", path.read(into));
+        assertEquals("AAAx1one", decode(into));
+        assertEquals("00", path.read(into));
+        assertEquals("CCCx1thr", decode(into));
+        assertEquals("21", path.rewrite(record("CCC", "z1", "thr")));
+        assertEquals("00", path.readKey(0, key("y1"), into));
+        assertEquals("BBBy1two", decode(into));
+        assertEquals("00", path.rewrite(record("BBB", "y1", "new")));
+        assertEquals("02", path.writeKey(record("ABA", "x1", "add")));
+        assertEquals("00", path.deleteKey(key("x1")));
+        assertEquals("23", path.readKey(0, key("q9"), into));
+        path.close();
+
+        // 書いた順が、開き直しても、どちらから開いても残る
+        path = new IndexedDataSet(directory.resolve("K.PATH"), LAYOUT, alternate, List.of());
+        path.open(OpenMode.INPUT, false);
+        path.read(into);
+        assertEquals("CCCx1thr", decode(into));
+        path.read(into);
+        assertEquals("ABAx1add", decode(into));
+        path.close();
+
+        assertEquals("39", new IndexedDataSet(directory.resolve("K.PATH"), LAYOUT, PRIMARY, List.of())
+                .open(OpenMode.INPUT, false));
+        assertEquals("39", new IndexedDataSet(directory.resolve("K.AIX"), LAYOUT, alternate, List.of())
+                .open(OpenMode.INPUT, false));
+
+        LAYOUT.withCluster("AIX,2,3,U,K.DAT").write(directory.resolve("K.AIX"));
+        IndexedDataSet base = at("K.DAT");
+        base.open(OpenMode.IO, false);
+        assertEquals("22", base.writeKey(record("ZZZ", "y1", "dup")));
+        assertEquals(2, base.vsamFunction());
+        assertEquals("00", base.writeKey(record("ZZZ", "y2", "new")));
+        base.close();
+    }
+
+    @Test
     @DisplayName("順次読みは主鍵の順に返す (FR-102)")
     void sequentialReadingFollowsTheKeyOrder() {
         IndexedDataSet file = seeded("K.DAT");

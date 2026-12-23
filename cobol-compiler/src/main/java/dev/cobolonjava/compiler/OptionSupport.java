@@ -62,6 +62,7 @@ final class OptionSupport {
             // 1390 と 1399 は ICU の表から作った文字集合で持つ
             Map.entry("CODEPAGE", Set.of("1047", "01047", "IBM-1047", "37", "037",
                     "930", "939", "1140", "IBM-1140", "1390", "1399")),
+            Map.entry("DISPSIGN", Set.of("COMPAT", "C", "SEP", "S")),
             Map.entry("QUALIFY", Set.of("COMPAT", "EXTEND", "C", "E")),
             Map.entry("PGMNAME", Set.of("COMPAT", "CO")),
             Map.entry("INTDATE", Set.of("ANSI", "LILIAN")),
@@ -75,7 +76,7 @@ final class OptionSupport {
     private static final Set<String> RESULT_CHANGING = Set.of(
             "ARITH", "TRUNC", "NUMPROC", "NUMCLS", "FLOAT", "CODEPAGE", "APOST", "APOSTROPHE",
             "COMPATIBILITY",
-            "ZONEDATA", "INTDATE", "PGMNAME", "CURRENCY", "QUALIFY",
+            "DISPSIGN", "ZONEDATA", "INTDATE", "PGMNAME", "CURRENCY", "QUALIFY",
             // NSYMBOL(DBCS) は PIC N を DBCS (DISPLAY-1) にする。持っていない
             "NSYMBOL");
 
@@ -85,7 +86,7 @@ final class OptionSupport {
             "RENT", "NUMBER", "ADV", "SEQ", "SEQUENCE", "OBJECT", "NAME", "LIB",
             "COMPILE", "TERMINAL", "TERM", "LINECOUNT", "SPACE", "WORD", "DATA", "DECK",
             "STGOPT", "THREAD", "VBREF", "EXIT", "DUMP", "ADATA", "MDECK", "INVDATA",
-            "RULES", "SUPPRMSG", "DISPSIGN", "HGPR", "AFP", "ARCH", "TUNE", "MAXPCF",
+            "RULES", "SUPPRMSG", "HGPR", "AFP", "ARCH", "TUNE", "MAXPCF",
             "DLL", "EXPORTALL", "WSCLEAR", "LANGUAGE", "LANG", "BUFSIZE",
             "SIZE", "INITCHECK", "VLR", "SQLCCSID", "SQLIMS", "SERVICE");
 

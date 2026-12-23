@@ -283,7 +283,7 @@ IBM-930 で測った値:
   データが長ければ入る分だけ写して `LENGERR`。受取域の残りは書き換えない。container が無ければ `CONTAINERERR`
 - PUT: `FLENGTH` (省けば `FROM` の長さ) の分を写して置く。`FROM` を越える長さは失敗させる
 - 名前は 16 byte の英数字の域か、16 文字以内の定数。末尾の空白だけを落とし、大文字小文字は変えない
-- `DATATYPE`、`INTOCCSID`、`SET`、`NODATA`、`APPEND` などの変換・番地を伴う option は断る
+- `SET(番地)`、`NODATA`、`APPEND` を受ける (P-201)。`DATATYPE`、`INTOCCSID` などの文字の変換を伴う option は断る
 - task が終われば現在の channel の container を `TaskCompletion` の payload に返し、入力と同じ上限で検査する
 
 ## 10. 実装順序

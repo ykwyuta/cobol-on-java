@@ -91,6 +91,9 @@ class CicsTerminalGenerationTest {
                 "COPY SCRSET.",
                 "COPY DFHAID.",
                 "01  WS-RESP PIC S9(8) COMP.",
+                "01  WS-NAME PIC X(8) VALUE 'SCRMP'.",
+                "01  WS-SET PIC X(8) VALUE 'SCRSET'.",
+                "01  WS-POS PIC S9(4) COMP VALUE 165.",
                 "01  WS-TEXT PIC X(13) VALUE 'Session ended'.",
                 "LINKAGE SECTION.",
                 "01  LK-AREA PIC X(4).",
@@ -247,15 +250,97 @@ class CicsTerminalGenerationTest {
     }
 
     @Test
+    @DisplayName("HANDLE AIDはRECEIVEのあとkeyごとの段落へ移り、labelの無いkeyとENTER、RESPつきの命令では移らない")
+    void transfersByAttentionKey() throws IOException {
+        CobolCompiler compiler = compiler();
+        String[] lines = {
+            "EXEC CICS HANDLE AID PF3(KEY-3) ANYKEY(KEY-ANY) PF10 END-EXEC.",
+            "EXEC CICS HANDLE CONDITION MAPFAIL(KEY-NONE) END-EXEC.",
+            "MOVE LOW-VALUES TO SCRMPI.",
+            "EXEC CICS RECEIVE MAP('SCRMP') MAPSET(WS-SET) END-EXEC.",
+            "MOVE 'NEXT' TO LK-AREA.",
+            "GO TO DONE.",
+            "KEY-3.",
+            "    MOVE 'PF3 ' TO LK-AREA.",
+            "    IF CUSTNOI(1:3) = '042' MOVE 'PF3D' TO LK-AREA.",
+            "    GO TO DONE.",
+            "KEY-ANY.",
+            "    MOVE 'ANY ' TO LK-AREA.",
+            "    GO TO DONE.",
+            "KEY-NONE.",
+            "    MOVE 'FAIL' TO LK-AREA.",
+            "DONE.",
+            "    EXEC CICS RETURN TRANSID('NXT1') COMMAREA(LK-AREA)",
+            "    END-EXEC.",
+        };
+        CobolCompiler.Result handled = compiler.compile("SCREEN1.cbl", program(lines));
+        String[] suppressed = lines.clone();
+        suppressed[3] = "EXEC CICS RECEIVE MAP('SCRMP') MAPSET(WS-SET)\n                NOHANDLE END-EXEC.";
+        CobolCompiler.Result noHandle = compiler.compile("SCREEN1.cbl", program(suppressed));
+        BmsScreenSnapshot sent = ((CicsTerminalScreen.MapScreen) run(
+                compiler.compile("SCREEN1.cbl", program(PROCEDURE)), "MAP ").screen().orElseThrow()).snapshot();
+
+        assertEquals("PF3D", key(handled, sent, BmsAid.PF3, true));
+        assertEquals("ANY ", key(handled, sent, BmsAid.PF7, true));
+        // MAPFAIL になる CLEAR でも、HANDLE AID を先に見る
+        assertEquals("ANY ", key(handled, sent, BmsAid.CLEAR, false));
+        assertEquals("NEXT", key(handled, sent, BmsAid.PF10, true));
+        assertEquals("NEXT", key(handled, sent, BmsAid.ENTER, true));
+        assertEquals("NEXT", key(noHandle, sent, BmsAid.PF3, true));
+    }
+
+    private static String key(CobolCompiler.Result compiled, BmsScreenSnapshot sent, BmsAid aid, boolean data) {
+        CicsTaskContext task = new CicsTaskContext(new CicsTaskId("task_terminal_aid"),
+                TransId.of("TX01"), "terminal-test", Instant.parse("2026-09-10T03:00:03Z")).withTerminal(
+                Optional.of(new BmsTerminalInput(aid, data ? 0 : -1, data
+                        ? List.of(new BmsTerminalInput.FieldInput("CUSTNO", 1, "042")) : List.of())),
+                Optional.of(sent));
+        return CodePages.DEFAULT.decode(run(compiled, "RECV", task).payload().commarea());
+    }
+
+    @Test
+    @DisplayName("SEND MAPはMAPとCURSORのデータ名、省いたFROM、ERASEAUPを受け、SEND TEXTはLENGTHまで送る")
+    void sendsWithDataNamesAndEraseAllUnprotected() throws IOException {
+        CobolCompiler compiler = compiler();
+        BmsScreenSnapshot named = ((CicsTerminalScreen.MapScreen) run(compiler.compile("SCREEN1.cbl", program(
+                "MOVE LOW-VALUES TO SCRMPO",
+                "MOVE 'HELLO' TO MESSAGEO",
+                "MOVE 'ALICE' TO NAMEO",
+                "EXEC CICS SEND MAP(WS-NAME) MAPSET(WS-SET) FROM(SCRMPO)",
+                "     ERASE DEFAULT CURSOR(WS-POS) END-EXEC",
+                "MOVE LOW-VALUES TO SCRMPO",
+                "MOVE '7' TO CUSTNOO",
+                "MOVE 85 TO WS-POS",
+                "EXEC CICS SEND MAP('SCRMP') MAPSET('SCRSET') DATAONLY",
+                "     ERASEAUP CURSOR(WS-POS) END-EXEC",
+                "EXEC CICS RETURN END-EXEC.")), "MAP ").screen().orElseThrow()).snapshot();
+
+        assertEquals("        ", named.field("NAME", 1).orElseThrow().data());
+        assertEquals("7         ", named.field("CUSTNO", 1).orElseThrow().data());
+        assertEquals(String.format("%-20s", "HELLO"), named.field("MESSAGE", 1).orElseThrow().data());
+        assertEquals(85, named.cursorOffset());
+
+        assertEquals(Optional.of(new CicsTerminalScreen.TextScreen("Session", true, false)),
+                run(compiler.compile("SCREEN1.cbl", program(
+                        "EXEC CICS SEND TEXT FROM(WS-TEXT) LENGTH(7) ERASE FREEKB",
+                        "END-EXEC",
+                        "EXEC CICS RETURN END-EXEC.")), "MAP ").screen());
+    }
+
+    @Test
     @DisplayName("SEND命令は合成規則を持たないoptionと、書き方の誤りを翻訳時に断る")
     void rejectsUnsupportedSendForms() throws IOException {
         CobolCompiler compiler = compiler();
         for (String[] rejected : List.of(
-                new String[] {"EXEC CICS SEND MAP('SCRMP') ERASE END-EXEC", "requires FROM"},
+                new String[] {"EXEC CICS SEND MAP('NOMAP') ERASE END-EXEC", "NOMAPO"},
+                new String[] {"EXEC CICS SEND MAP(WS-NAME) ERASE END-EXEC", "requires FROM"},
                 new String[] {"EXEC CICS SEND MAP('SCRMP') MAPONLY DATAONLY END-EXEC",
                         "mutually exclusive"},
-                new String[] {"EXEC CICS SEND MAP('SCRMP') FROM(SCRMPO) ERASEAUP END-EXEC",
-                        "unsupported SEND MAP option: ERASEAUP"},
+                new String[] {"EXEC CICS SEND MAP('SCRMP') ERASE ERASEAUP END-EXEC",
+                        "ERASE and ERASEAUP are mutually exclusive"},
+                new String[] {"EXEC CICS SEND MAP('SCRMP') CURSOR(WS-RESP) END-EXEC",
+                        "CURSOR must be a halfword"},
+                new String[] {"EXEC CICS HANDLE AID PF25(KEY-1) END-EXEC", "unsupported HANDLE AID option: PF25"},
                 new String[] {"EXEC CICS SEND CONTROL CURSOR END-EXEC", "requires a position"},
                 new String[] {"EXEC CICS SEND TEXT ERASE END-EXEC", "SEND TEXT requires FROM"},
                 new String[] {"EXEC CICS SEND MAP('SCRMP') FROM(WS-RESP) END-EXEC",
@@ -263,7 +348,7 @@ class CicsTerminalGenerationTest {
                 // 72 桁を越えると END-EXEC が切れる。受けない option の診断は INTO の検査より先に出る
                 new String[] {"EXEC CICS RECEIVE MAP('SCRMP') FROM(SCRMPI) END-EXEC",
                         "unsupported RECEIVE MAP option: FROM"},
-                new String[] {"EXEC CICS RECEIVE MAP('SCRMP') END-EXEC",
+                new String[] {"EXEC CICS RECEIVE MAP(WS-NAME) END-EXEC",
                         "RECEIVE MAP requires INTO"})) {
             CobolCompiler.Result result = compiler.compile("SCREEN1.cbl",
                     program(rejected[0], "GOBACK."));

@@ -94,6 +94,12 @@ public final class Jcl {
         private List<DdAssignment> dd = new ArrayList<>();
         /** 直前の DD 名。名前欄が空の DD カードは、これに連結される。 */
         private String lastDd;
+        /** {@code JOBLIB}。{@code STEPLIB} を書かないすべてのステップに効く。 */
+        private List<DdAssignment> jobLibrary = List.of();
+        /** {@code JOBLIB} の DD を読んでいるか。 */
+        private boolean readingJobLibrary;
+        /** {@code DDNAME=} の仮の行き先。同じステップの、あとの DD が決める。 */
+        private static final String LATER = "\u0000DDNAME=";
         /**
          * 開いている {@code IF} の条件。内側から外側の順ではなく、外側から並ぶ。
          *
@@ -155,6 +161,11 @@ public final class Jcl {
 
         private void readExec(JclCard card) {
             closeStep();
+            if (readingJobLibrary) {
+                jobLibrary = List.copyOf(dd);
+                dd = new ArrayList<>();
+                readingJobLibrary = false;
+            }
             if (jobName == null) {
                 report(card, "EXEC comes after JOB");
                 return;
@@ -182,7 +193,7 @@ public final class Jcl {
             }
             String value = JclOperands.value(operand);
             switch (key) {
-                case "PGM" -> program = value.toUpperCase(Locale.ROOT);
+                case "PGM" -> program = programOf(card, value.trim().toUpperCase(Locale.ROOT));
                 case "PARM" -> parm = JclOperands.unquote(value);
                 case "COND" -> condition = conditionOf(card, value);
                 // 手続きへ渡すシンボリックパラメタは展開の段で使い切っている
@@ -191,6 +202,61 @@ public final class Jcl {
                 }
                 default -> report(card, "EXEC does not support: " + key);
             }
+        }
+
+        /**
+         * {@code PGM=*.ステップ.DD}。その DD が指すメンバを動かす。メンバの名前がプログラムの名前になる。
+         */
+        private String programOf(JclCard card, String value) {
+            if (!value.startsWith("*.")) {
+                return value;
+            }
+            DdTarget target = referred(card, value);
+            String member = switch (target) {
+                case DdTarget.DataSet dataSet -> dataSet.member();
+                case DdTarget.Temporary temporary -> qualifierOf(temporary.name());
+                case null, default -> null;
+            };
+            if (member == null) {
+                if (target != null) {
+                    report(card, "PGM= must refer to a member of a library: " + value);
+                }
+                return value;
+            }
+            dd.add(new DdAssignment(Step.PROGRAM_DD,
+                    withDisposition(target, Disposition.of(Disposition.Status.OLD,
+                            Disposition.Action.PASS, Disposition.Action.PASS))));
+            return member.toUpperCase(Locale.ROOT);
+        }
+
+        /** {@code *.DD}、{@code *.ステップ.DD}、{@code *.ステップ.手続きのステップ.DD} が指す行き先。 */
+        private DdTarget referred(JclCard card, String reference) {
+            String text = reference.substring(2).toUpperCase(Locale.ROOT);
+            int dot = text.lastIndexOf('.');
+            String ddName = text.substring(dot + 1);
+            List<DdAssignment> found = dd;
+            if (dot >= 0) {
+                String step = text.substring(0, dot);
+                found = steps.stream().filter(one -> one.name().equals(step))
+                        .reduce((first, second) -> second).map(Step::dd).orElse(List.of());
+            }
+            for (DdAssignment assignment : found) {
+                if (assignment.name().equals(ddName)) {
+                    return assignment.target() instanceof DdTarget.Concatenation parts
+                            ? parts.parts().get(0) : assignment.target();
+                }
+            }
+            report(card, "the reference does not name an earlier DD: " + reference);
+            return null;
+        }
+
+        private static DdTarget withDisposition(DdTarget target, Disposition disposition) {
+            return switch (target) {
+                case DdTarget.DataSet set -> new DdTarget.DataSet(set.name(), set.member(), set.serial(),
+                        disposition, set.generation());
+                case DdTarget.Temporary temporary -> new DdTarget.Temporary(temporary.name(), disposition);
+                default -> target;
+            };
         }
 
         /**
@@ -300,8 +366,13 @@ public final class Jcl {
 
         private void readDd(JclCard card) {
             if (stepName == null) {
-                report(card, "DD comes inside a step");
-                return;
+                if (jobName == null || !(readingJobLibrary && card.name() == null
+                        || "JOBLIB".equalsIgnoreCase(card.name()))) {
+                    report(card, "DD comes inside a step");
+                    return;
+                }
+                // 最初の EXEC より前に書ける DD は JOBLIB だけである。続く名前の無い DD は連結になる
+                readingJobLibrary = true;
             }
             Allocation allocation = targetOf(card);
             if (allocation == null) {
@@ -384,8 +455,13 @@ public final class Jcl {
                         secondary = allocated.secondary();
                     }
                     case "VOL", "VOLUME" -> serial = serialOf(card, value);
-                    // 装置と記述の指定は、ファイルとして持つこの実装では効かない
-                    case "UNIT", "LRECL", "RECFM", "BLKSIZE", "DCB" ->
+                    // 装置の指定は、ファイルとして持つこの実装では何も変えない。翻訳と結合の手続きは
+                    // どの DD にも書いてある
+                    case "UNIT" -> {
+                    }
+                    case "DDNAME" -> special = new DdTarget.Temporary(LATER + value.trim().toUpperCase(Locale.ROOT));
+                    // 記述の指定は、ファイルとして持つこの実装では効かない
+                    case "LRECL", "RECFM", "BLKSIZE", "DCB" ->
                             report(card, key + " is not supported yet");
                     default -> report(card, "DD does not support: " + key);
                 }
@@ -396,6 +472,11 @@ public final class Jcl {
             if (name == null) {
                 report(card, "DD needs DSN=, SYSOUT=, DUMMY or *");
                 return null;
+            }
+            if (name.startsWith("*.")) {
+                DdTarget target = referred(card, name);
+                return target == null ? null
+                        : new Allocation(withDisposition(target, disposition), space, directory, secondary);
             }
             // 先頭が & のものは一時データセットである。シンボリックの展開を抜けた
             // あとなので、ここまで残っている & は名前の一部である
@@ -562,7 +643,9 @@ public final class Jcl {
         /** {@code DISP=(状態, 正常終了時, 異常終了時)}。書かれていないところは既定で埋める。 */
         private Disposition dispositionOf(JclCard card, String value, Disposition fallback) {
             List<String> parts = JclOperands.split(JclOperands.unwrap(value));
-            Disposition.Status status = Disposition.Status.of(parts.get(0));
+            // DISP=(,PASS) のように状態を省けば NEW である
+            Disposition.Status status = parts.get(0).isBlank() && parts.size() > 1
+                    ? Disposition.Status.NEW : Disposition.Status.of(parts.get(0));
             if (status == null) {
                 report(card, "unknown DISP: " + parts.get(0));
                 return fallback;
@@ -589,6 +672,11 @@ public final class Jcl {
                 return;
             }
             if (program != null) {
+                dd.replaceAll(assignment -> new DdAssignment(assignment.name(), settled(assignment.target()),
+                        assignment.space(), assignment.directoryBlocks(), assignment.secondary()));
+                if (dd.stream().noneMatch(assignment -> assignment.name().equals("STEPLIB"))) {
+                    dd.addAll(jobLibrary);
+                }
                 steps.add(new Step(stepName, program, parm, dd, combined()));
             }
             stepName = null;
@@ -598,6 +686,21 @@ public final class Jcl {
             dd = new ArrayList<>();
             lastDd = null;
             enclosing = List.of();
+        }
+
+        /** {@code DDNAME=} を、同じステップの DD の行き先に置き換える。その DD が無ければ空である。 */
+        private DdTarget settled(DdTarget target) {
+            if (target instanceof DdTarget.Concatenation parts) {
+                return new DdTarget.Concatenation(parts.parts().stream().map(this::settled).toList());
+            }
+            if (!(target instanceof DdTarget.Temporary later) || !later.name().startsWith(LATER)) {
+                return target;
+            }
+            String wanted = later.name().substring(LATER.length());
+            return dd.stream().filter(assignment -> assignment.name().equals(wanted))
+                    .map(DdAssignment::target)
+                    .filter(found -> !(found instanceof DdTarget.Temporary other && other.name().startsWith(LATER)))
+                    .findFirst().orElse(new DdTarget.Dummy());
         }
 
         /** 囲んでいる条件と、そのステップ自身の {@code COND} を重ねる。 */

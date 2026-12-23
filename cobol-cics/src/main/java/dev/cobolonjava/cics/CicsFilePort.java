@@ -49,7 +49,7 @@ public interface CicsFilePort {
     }
 
     /**
-     * 読んだ record。NORMAL でなければ data と id は null。id は命令の RIDFLD の形の識別
+     * 読んだ record。NORMAL でも DUPKEY でもなければ data と id は null。id は命令の RIDFLD の形の識別
      * (KSDS の鍵、RRDS の相対レコード番号、RBA / XRBA、BDAM の block の参照)。token は TOKEN で持ったときの値。
      */
     record Found(int response, int response2, byte[] data, byte[] id, int token) {

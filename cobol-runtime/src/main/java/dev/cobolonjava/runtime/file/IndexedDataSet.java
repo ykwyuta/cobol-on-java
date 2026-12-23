@@ -64,10 +64,16 @@ public final class IndexedDataSet implements KeyedDataSet {
         }
     }
 
-    private final Path path;
+    private final Path named;
+    private final Key declaredPrimary;
+    private final List<Key> declaredAlternates;
+    /** 実際に読み書きするもの。経路を開いたときは基本クラスターである (暫定判断 P-203)。 */
+    private Path path;
     private DataSetAttributes attributes;
-    private final Key primary;
-    private final List<Key> alternates;
+    private Key primary;
+    private List<Key> alternates;
+    /** 開いたものが代替索引の経路か。プログラムの主鍵が、ここでは 1 つ目の副鍵になる。 */
+    private boolean throughPath;
 
     private OpenMode mode;
     /** 主鍵からレコードを引く。並びは主鍵の順である。 */
@@ -93,10 +99,13 @@ public final class IndexedDataSet implements KeyedDataSet {
 
     public IndexedDataSet(Path path, DataSetAttributes attributes, Key primary,
                           List<Key> alternates) {
+        this.named = path;
         this.path = path;
         this.attributes = attributes;
+        this.declaredPrimary = primary;
         this.primary = primary;
-        this.alternates = List.copyOf(alternates);
+        this.declaredAlternates = List.copyOf(alternates);
+        this.alternates = declaredAlternates;
     }
 
     /** 属性をサイドカーから読んで開く用意をする。サイドカーがなければ宣言に拠る。 */
@@ -144,6 +153,10 @@ public final class IndexedDataSet implements KeyedDataSet {
         if (mode != null) {
             return FileStatus.ALREADY_OPEN;
         }
+        String conflict = follow(requested);
+        if (conflict != null) {
+            return conflict;
+        }
         String refused = allocation.opening(path, requested, optional, attributes.codePage());
         if (refused != null) {
             return refused;
@@ -164,7 +177,7 @@ public final class IndexedDataSet implements KeyedDataSet {
         }
         rebuildIndexes();
         mode = requested;
-        active = 0;
+        active = throughPath ? 1 : 0;
         rewind();
         current = null;
         lastWritten = null;
@@ -172,6 +185,44 @@ public final class IndexedDataSet implements KeyedDataSet {
         return missing && requested != OpenMode.OUTPUT
                 ? FileStatus.OPTIONAL_CREATED
                 : FileStatus.OK;
+    }
+
+    /**
+     * 経路なら基本クラスターへ替え、基本クラスターなら付いている代替索引を足す (暫定判断 P-203)。
+     *
+     * <p>代替索引は、プログラムが {@code ALTERNATE RECORD KEY} を書いていなくても効く。重複を許さない
+     * 索引に同じ値を足す書き込みは、どのプログラムから書いても断られる。
+     */
+    private String follow(OpenMode requested) {
+        AlternateIndexPath via = AlternateIndexPath.of(named);
+        path = via == null ? named : via.base();
+        primary = via == null ? declaredPrimary : via.primary();
+        throughPath = via != null && via.alternate() != null;
+        List<Key> keys = new ArrayList<>();
+        if (throughPath) {
+            Key used = via.alternate();
+            // プログラムの鍵は代替索引の鍵でなければならない。中身を入れ替える開き方もできない
+            if (requested == OpenMode.OUTPUT || !declaredAlternates.isEmpty() || !samePlace(declaredPrimary, used)) {
+                return FileStatus.ATTRIBUTE_CONFLICT;
+            }
+            keys.add(used);
+        } else {
+            if (via != null && !samePlace(declaredPrimary, primary)) {
+                return FileStatus.ATTRIBUTE_CONFLICT;
+            }
+            keys.addAll(declaredAlternates);
+        }
+        for (Key each : AlternateIndexPath.indexesOf(path)) {
+            if (keys.stream().noneMatch(known -> samePlace(known, each))) {
+                keys.add(each);
+            }
+        }
+        alternates = List.copyOf(keys);
+        return null;
+    }
+
+    private static boolean samePlace(Key left, Key right) {
+        return left.offset() == right.offset() && left.length() == right.length();
     }
 
     @Override
@@ -248,8 +299,17 @@ public final class IndexedDataSet implements KeyedDataSet {
      */
     private void saveArrivalOrder() throws IOException {
         Path file = arrivalOrderFile();
-        boolean any = false;
         StringBuilder text = new StringBuilder();
+        java.util.Set<String> known = new java.util.HashSet<>();
+        alternates.forEach(each -> known.add(placeOf(each)));
+        // このプログラムが知らない副鍵の並びは、そのまま残す
+        for (String line : Files.isReadable(file)
+                ? Files.readAllLines(file, java.nio.charset.StandardCharsets.US_ASCII) : List.<String>of()) {
+            int space = line.indexOf(' ');
+            if (space > 0 && line.lastIndexOf(':', space) > 0 && !known.contains(line.substring(0, space))) {
+                text.append(line).append('\n');
+            }
+        }
         for (int i = 0; i < alternates.size(); i++) {
             if (!alternates.get(i).duplicates()) {
                 continue;
@@ -258,18 +318,35 @@ public final class IndexedDataSet implements KeyedDataSet {
                 if (chain.size() < 2) {
                     continue;
                 }
-                any = true;
                 for (ByteKey key : chain) {
-                    text.append(i).append(' ')
+                    text.append(placeOf(alternates.get(i))).append(' ')
                             .append(java.util.HexFormat.of().formatHex(key.bytes())).append('\n');
                 }
             }
         }
-        if (any) {
+        if (!text.isEmpty()) {
             Files.writeString(file, text.toString(), java.nio.charset.StandardCharsets.US_ASCII);
         } else {
             Files.deleteIfExists(file);
         }
+    }
+
+    /** 副鍵を、並び順ではなく場所で指す。開いたプログラムによって並び順が違うからである。 */
+    private static String placeOf(Key key) {
+        return key.offset() + ":" + key.length();
+    }
+
+    /** 覚え書きの副鍵が、いまの何番目か。古い覚え書きは場所ではなく並び順の番号である。 */
+    private int alternateAt(String written) {
+        if (written.indexOf(':') < 0) {
+            return Integer.parseInt(written);
+        }
+        for (int i = 0; i < alternates.size(); i++) {
+            if (placeOf(alternates.get(i)).equals(written)) {
+                return i;
+            }
+        }
+        return Integer.MAX_VALUE;
     }
 
     private void restoreArrivalOrder() {
@@ -289,7 +366,7 @@ public final class IndexedDataSet implements KeyedDataSet {
                 if (space <= 0) {
                     continue;
                 }
-                int index = Integer.parseInt(line.substring(0, space));
+                int index = alternateAt(line.substring(0, space));
                 if (index < ordinals.size()) {
                     ordinals.get(index).put(new ByteKey(java.util.HexFormat.of()
                             .parseHex(line.substring(space + 1).trim())), ordinal++);
@@ -504,9 +581,10 @@ public final class IndexedDataSet implements KeyedDataSet {
     /**
      * 鍵で読む (要件 FR-101)。
      *
-     * @param keyIndex {@code 0} が主鍵、{@code 1} 以降が {@code ALTERNATE RECORD KEY} の並び順
+     * @param programKey {@code 0} が主鍵、{@code 1} 以降が {@code ALTERNATE RECORD KEY} の並び順
      */
-    public String readKey(int keyIndex, byte[] key, byte[] into) {
+    public String readKey(int programKey, byte[] key, byte[] into) {
+        int keyIndex = programKey + (throughPath ? 1 : 0);
         viaAlternate = keyIndex != 0;
         String checked = readable();
         if (checked != null && !FileStatus.NOT_READABLE.equals(checked)) {
@@ -578,7 +656,8 @@ public final class IndexedDataSet implements KeyedDataSet {
     }
 
     /** 位置だけを決める (要件 FR-101)。 */
-    public String start(int keyIndex, byte[] key, KeyRelation relation) {
+    public String start(int programKey, byte[] key, KeyRelation relation) {
+        int keyIndex = programKey + (throughPath ? 1 : 0);
         viaAlternate = keyIndex != 0;
         String checked = readable();
         if (checked != null && !FileStatus.NOT_READABLE.equals(checked)) {
@@ -664,7 +743,7 @@ public final class IndexedDataSet implements KeyedDataSet {
             return checked;
         }
         ByteKey key = keyOf(from, primary);
-        if (lastWritten != null && key.compareTo(lastWritten) <= 0) {
+        if (!throughPath && lastWritten != null && key.compareTo(lastWritten) <= 0) {
             return FileStatus.KEY_SEQUENCE;
         }
         String status = insert(key, from);
@@ -755,10 +834,7 @@ public final class IndexedDataSet implements KeyedDataSet {
         if (current == null) {
             return FileStatus.NO_CURRENT_RECORD;
         }
-        if (!keyOf(from, primary).equals(current)) {
-            return FileStatus.KEY_SEQUENCE;
-        }
-        return replace(current, from);
+        return keysKept(current, from) ? replace(current, from) : FileStatus.KEY_SEQUENCE;
     }
 
     /** 鍵で引いて書き換える (要件 FR-101)。レコードの中の主鍵が相手を決める。 */
@@ -768,8 +844,23 @@ public final class IndexedDataSet implements KeyedDataSet {
         if (checked != null) {
             return checked;
         }
-        ByteKey key = keyOf(from, primary);
-        return records.containsKey(key) ? replace(key, from) : FileStatus.NO_RECORD;
+        ByteKey key = throughPath ? firstOf(keyOf(from, alternates.get(0))) : keyOf(from, primary);
+        if (key == null || !records.containsKey(key)) {
+            return FileStatus.NO_RECORD;
+        }
+        return keysKept(key, from) ? replace(key, from) : FileStatus.KEY_SEQUENCE;
+    }
+
+    /** 主鍵も、経路を通しているならその代替鍵も、書き換えでは変えられない。 */
+    private boolean keysKept(ByteKey key, byte[] from) {
+        return keyOf(from, primary).equals(key) && (!throughPath
+                || keyOf(from, alternates.get(0)).equals(keyOf(records.get(key), alternates.get(0))));
+    }
+
+    /** 経路の鍵が指す最初のレコードの主鍵。無ければ {@code null}。 */
+    private ByteKey firstOf(ByteKey alternate) {
+        List<ByteKey> keys = indexes.get(0).get(alternate);
+        return keys == null || keys.isEmpty() ? null : keys.get(0);
     }
 
     private String replace(ByteKey key, byte[] from) {
@@ -809,7 +900,10 @@ public final class IndexedDataSet implements KeyedDataSet {
             return checked;
         }
         ByteKey wanted = new ByteKey(key.clone());
-        if (!records.containsKey(wanted)) {
+        if (throughPath) {
+            wanted = firstOf(wanted);
+        }
+        if (wanted == null || !records.containsKey(wanted)) {
             return FileStatus.NO_RECORD;
         }
         remove(wanted);

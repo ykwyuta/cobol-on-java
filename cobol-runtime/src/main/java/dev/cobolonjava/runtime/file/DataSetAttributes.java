@@ -35,12 +35,20 @@ import java.util.Locale;
  * @param codePage     文字の解釈。区切りの改行もここから引く
  * @param emptySlots   相対編成の空きスロットの番号 (1 起点)。ほかの編成では空
  * @param directoryBlocks 区分データセットのディレクトリブロックの数。ほかでは {@code 0}
+ * @param cluster      {@code DEFINE CLUSTER} が言った編成と鍵 ({@code KSDS,長さ,位置} /
+ *                     {@code ESDS} / {@code RRDS})。VSAM でなければ空
  */
 public record DataSetAttributes(RecordFormat format, int recordLength, CodePage codePage,
-                                List<Integer> emptySlots, int directoryBlocks) {
+                                List<Integer> emptySlots, int directoryBlocks, String cluster) {
 
     public DataSetAttributes {
         emptySlots = List.copyOf(emptySlots);
+    }
+
+    /** VSAM のクラスターではない構成。 */
+    public DataSetAttributes(RecordFormat format, int recordLength, CodePage codePage,
+                             List<Integer> emptySlots, int directoryBlocks) {
+        this(format, recordLength, codePage, emptySlots, directoryBlocks, "");
     }
 
     /** ディレクトリを持たない構成。区分データセット以外はこちらである。 */
@@ -61,7 +69,13 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
 
     /** レコード長だけを差し替える。 */
     public DataSetAttributes withRecordLength(int value) {
-        return new DataSetAttributes(format, value, codePage, emptySlots, directoryBlocks);
+        return new DataSetAttributes(format, value, codePage, emptySlots, directoryBlocks, cluster);
+    }
+
+    /** {@code DEFINE CLUSTER} が言った編成を差し替える。 */
+    public DataSetAttributes withCluster(String value) {
+        return new DataSetAttributes(format, recordLength, codePage, emptySlots,
+                directoryBlocks, value);
     }
 
     /**
@@ -75,7 +89,7 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
      * あり、同じサイドカーに置くのが素直である。
      */
     public DataSetAttributes withDirectoryBlocks(int value) {
-        return new DataSetAttributes(format, recordLength, codePage, emptySlots, value);
+        return new DataSetAttributes(format, recordLength, codePage, emptySlots, value, cluster);
     }
 
     /**
@@ -86,7 +100,8 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
      * レコードのバイト列の外にある。したがってサイドカーに持つ (暫定判断 P-039)。
      */
     public DataSetAttributes withEmptySlots(List<Integer> values) {
-        return new DataSetAttributes(format, recordLength, codePage, values, directoryBlocks);
+        return new DataSetAttributes(format, recordLength, codePage, values, directoryBlocks,
+                cluster);
     }
 
     /** サイドカーのパス。 */
@@ -130,6 +145,18 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
      * 宣言と食い違っていてもバイト列の事実は変わらないためである。
      */
     public static DataSetAttributes read(Path data, DataSetAttributes fallback) {
+        DataSetAttributes written = readRaw(data, fallback);
+        // 経路は自分のレコードを持たない。切り方は基本クラスターのものである (暫定判断 P-203)
+        return written.cluster().startsWith(AlternateIndexPath.PATH)
+                ? readRaw(AlternateIndexPath.baseOf(data), fallback) : written;
+    }
+
+    /** サイドカーに書いてある {@code cluster=} の値。経路をたどらない。 */
+    public static String clusterOf(Path data) {
+        return readRaw(data, standard()).cluster();
+    }
+
+    private static DataSetAttributes readRaw(Path data, DataSetAttributes fallback) {
         Path sidecar = sidecarOf(pointedTo(data));
         if (!Files.isReadable(sidecar)) {
             return fallback;
@@ -156,13 +183,14 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
         return switch (name) {
             case "recfm" -> new DataSetAttributes(RecordFormat.of(value),
                     attributes.recordLength(), attributes.codePage(), attributes.emptySlots(),
-                    attributes.directoryBlocks());
+                    attributes.directoryBlocks(), attributes.cluster());
             case "lrecl" -> attributes.withRecordLength(Integer.parseInt(value));
             case "codepage" -> new DataSetAttributes(attributes.format(),
                     attributes.recordLength(), CodePages.forName(value), attributes.emptySlots(),
-                    attributes.directoryBlocks());
+                    attributes.directoryBlocks(), attributes.cluster());
             case "empty" -> attributes.withEmptySlots(slotsOf(value));
             case "dirblks" -> attributes.withDirectoryBlocks(Integer.parseInt(value));
+            case "cluster" -> attributes.withCluster(value);
             default -> attributes;
         };
     }
@@ -190,8 +218,14 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
         return sb.toString();
     }
 
-    /** サイドカーを書く。データセットを作った側が属性を残すために使う。 */
+    /**
+     * サイドカーを書く。データセットを作った側が属性を残すために使う。
+     *
+     * <p>クラスターの定義は {@code DEFINE} から {@code DELETE} まで変わらない。中身を書き直した
+     * だけのプログラムは定義を知らないので、いまあるものを残す。
+     */
     public void write(Path data) {
+        String kept = cluster.isEmpty() ? clusterOf(data) : cluster;
         String text = "recfm=" + switch (format) {
             case FIXED -> "F";
             case VARIABLE -> "V";
@@ -201,7 +235,8 @@ public record DataSetAttributes(RecordFormat format, int recordLength, CodePage 
                 + "codepage=" + codePage.name() + System.lineSeparator()
                 + (emptySlots.isEmpty() ? "" : "empty=" + join(emptySlots) + System.lineSeparator())
                 + (directoryBlocks <= 0 ? ""
-                        : "dirblks=" + directoryBlocks + System.lineSeparator());
+                        : "dirblks=" + directoryBlocks + System.lineSeparator())
+                + (kept.isEmpty() ? "" : "cluster=" + kept + System.lineSeparator());
         try {
             Files.writeString(sidecarOf(data), text, StandardCharsets.UTF_8);
         } catch (IOException e) {

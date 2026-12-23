@@ -84,9 +84,8 @@ class MixedLanguageJobTest {
 
             assertEquals(0, result.returnCode(), result.toString());
         }
-        // HLASM の AP が 41 に 1 を足した。符号付きの項目の DISPLAY は、最後の桁に符号を重ねた
-        // ゾーン形式で出る (+2 は 'B')
-        assertEquals(List.of("COBOL 0004B", "PL/I"),
+        // HLASM の AP が 41 に 1 を足した。詰め 10 進の DISPLAY は、負のときだけ最後の桁に符号を重ねる
+        assertEquals(List.of("COBOL 00042", "PL/I"),
                 out.toString(StandardCharsets.UTF_8).lines().toList());
     }
 }

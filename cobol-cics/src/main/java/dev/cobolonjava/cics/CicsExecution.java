@@ -12,7 +12,7 @@ import java.util.Optional;
 public final class CicsExecution {
 
     private final CicsTaskContext task;
-    private final int commareaLength;
+    private int commareaLength;
     private final CicsEnvironment environment;
     private CicsGateway gateway;
     private CicsEib eib;
@@ -31,14 +31,18 @@ public final class CicsExecution {
     record ConditionHandler(Object owner, int target) {
     }
 
+    /** 選んだabend exit。{@code program} があれば {@code level} でそのprogramへ、無ければ段落へ移る。 */
+    record AbendExit(Object owner, int target, String program, Object level) {
+    }
+
     /** HANDLE ABEND LABELの所有program、段落番号、有効状態。 */
-    private record AbendHandler(Object owner, int target, boolean active) {
+    private record AbendHandler(Object owner, int target, String program, boolean active) {
         private AbendHandler deactivate() {
-            return new AbendHandler(owner, target, false);
+            return new AbendHandler(owner, target, program, false);
         }
 
         private AbendHandler activate() {
-            return new AbendHandler(owner, target, true);
+            return new AbendHandler(owner, target, program, true);
         }
     }
 
@@ -127,18 +131,22 @@ public final class CicsExecution {
         containers.forEach((key, value) -> copied.put(key, value.clone()));
         currentChannel = copied;
         currentChannelName = name;
+        taskChannel = copied;
         if (name != null) {
             channels.put(name, copied);
         }
     }
 
-    /** 現在のchannelのcontainer。channelが無ければ空。 */
+    /** taskを起こしたchannel。XCTLで現在のchannelが替わっても、応答にはこれを返す。 */
+    private Map<String, byte[]> taskChannel;
+
+    /** taskを起こしたchannelのcontainer。channelが無ければ空。 */
     public synchronized Optional<Map<String, byte[]>> currentChannelContainers() {
-        if (currentChannel == null) {
+        if (taskChannel == null) {
             return Optional.empty();
         }
         Map<String, byte[]> copy = new java.util.LinkedHashMap<>();
-        currentChannel.forEach((key, value) -> copy.put(key, value.clone()));
+        taskChannel.forEach((key, value) -> copy.put(key, value.clone()));
         return Optional.of(copy);
     }
 
@@ -248,9 +256,82 @@ public final class CicsExecution {
         channels.put(name, copied);
     }
 
-    /** 初期programまたはXCTL先が、現在のLINK levelのprogramになる。 */
+    /**
+     * 初期program、XCTL先、abend exitのprogramが、現在のLINK levelのprogramになる。
+     *
+     * <p>前のprogramが登録した処置は、そのprogramとともに終わる。
+     */
     public synchronized void startProgram(String programName) {
-        currentHandleLevel().programName = Objects.requireNonNull(programName, "programName");
+        HandleLevel current = currentHandleLevel();
+        current.programName = Objects.requireNonNull(programName, "programName");
+        current.handlers.clear();
+        current.abendHandler = null;
+        current.savedHandlers.clear();
+    }
+
+    /** 現在のLINK levelを表す目印。 */
+    synchronized Object currentLevel() {
+        return currentHandleLevel();
+    }
+
+    /** いちばん上のLINK levelにいるか。{@code RETURN TRANSID}はそこでだけ書ける。 */
+    synchronized boolean atHighestLevel() {
+        return handleLevels.size() == 1;
+    }
+
+    /** EIBCALENを今動くprogramのCOMMAREAの長さにし、前の長さを返す。 */
+    synchronized int enterCommarea(int length) {
+        int previous = commareaLength;
+        commareaLength = length;
+        if (eib != null) {
+            eib.setCommareaLength(length);
+        }
+        return previous;
+    }
+
+    synchronized boolean hasCurrentChannel() {
+        return currentChannel != null;
+    }
+
+    /** programがtaskの中にあるか。 */
+    boolean programExists(String program) {
+        if (!(gateway instanceof DefaultCicsGateway standard)) {
+            throw new CicsTaskStateException("INQUIRE PROGRAM needs the standard CICS gateway");
+        }
+        return standard.programExists(program);
+    }
+
+    /** 次のLINKかXCTLに書かれたCHANNELの名前。 */
+    private String nextChannel;
+
+    synchronized void nextChannel(String name) {
+        nextChannel = name;
+    }
+
+    /** LINK / XCTLしたprogramの現在のchannel。CHANNELを書かなければ持たない。 */
+    private void switchChannel(String name) {
+        currentChannel = name == null ? null
+                : channels.computeIfAbsent(name, ignored -> new java.util.LinkedHashMap<>());
+        currentChannelName = name;
+    }
+
+    /** STARTBROWSE CONTAINERごとの、container の名前の残り。ENDBROWSEしたものはnull。 */
+    private final java.util.List<Deque<String>> containerBrowses = new java.util.ArrayList<>();
+
+    synchronized int openContainerBrowse(java.util.Collection<String> names) {
+        containerBrowses.add(new ArrayDeque<>(new java.util.TreeSet<>(names)));
+        return containerBrowses.size();
+    }
+
+    synchronized Optional<Deque<String>> containerBrowse(int token) {
+        return token < 1 || token > containerBrowses.size()
+                ? Optional.empty() : Optional.ofNullable(containerBrowses.get(token - 1));
+    }
+
+    synchronized void closeContainerBrowse(int token) {
+        if (token >= 1 && token <= containerBrowses.size()) {
+            containerBrowses.set(token - 1, null);
+        }
     }
 
     /** 現在のLINK levelでCICSが起動したprogramの名前。起動記録が無ければ失敗する。 */
@@ -268,6 +349,9 @@ public final class CicsExecution {
             throw new CicsTaskStateException("CICS execution is already bound");
         }
         this.gateway = gateway;
+        if (gateway instanceof DefaultCicsGateway standard) {
+            standard.attach(this);
+        }
     }
 
     public CicsCommandOutcome execute(CicsCommand command) {
@@ -280,19 +364,38 @@ public final class CicsExecution {
             throw new CicsTaskStateException("CICS execution is not bound to a gateway");
         }
         boolean link = command instanceof LinkCommand;
+        String channel;
+        Map<String, byte[]> callerChannel;
+        String callerChannelName;
+        synchronized (this) {
+            channel = nextChannel;
+            nextChannel = null;
+            callerChannel = currentChannel;
+            callerChannelName = currentChannelName;
+        }
         if (link) {
             synchronized (this) {
+                switchChannel(channel);
                 HandleLevel level = new HandleLevel();
                 level.programName = ((LinkCommand) command).target().value();
                 handleLevels.push(level);
             }
         }
         try {
-            return Objects.requireNonNull(current.execute(command, task), "CICS command outcome");
+            CicsCommandOutcome outcome =
+                    Objects.requireNonNull(current.execute(command, task), "CICS command outcome");
+            if (command instanceof XctlCommand && outcome.responseCode() == CicsResponseCode.NORMAL) {
+                synchronized (this) {
+                    switchChannel(channel);
+                }
+            }
+            return outcome;
         } finally {
             if (link) {
                 synchronized (this) {
                     handleLevels.pop();
+                    currentChannel = callerChannel;
+                    currentChannelName = callerChannelName;
                 }
             }
         }
@@ -308,6 +411,27 @@ public final class CicsExecution {
             throw new CicsTaskStateException("CICS EIB code page changed within a task");
         }
         return eib;
+    }
+
+    /** HANDLE AIDのkeyは、condition codeと重ならない番号で同じ表に置く。PUSH / POP HANDLEで一緒に動く。 */
+    private static final int AID_BASE = 0x10000;
+
+    /** HANDLE AIDのoption 1つを登録する。targetが負なら、そのkeyでは移らない。 */
+    public synchronized void handleAid(Object owner, int aid, int target) {
+        currentHandleLevel().handlers.put(AID_BASE + aid,
+                target < 0 ? new ConditionHandler(null, IGNORE_CONDITION) : new ConditionHandler(owner, target));
+    }
+
+    /** 端末が送ったAIDの移り先。無ければ空。 */
+    synchronized Optional<ConditionHandler> aidHandler(dev.cobolonjava.cics.bms.BmsAid aid) {
+        Map<Integer, ConditionHandler> handlers = currentHandleLevel().handlers;
+        ConditionHandler selected = handlers.get(AID_BASE + aid.value());
+        boolean any = aid == dev.cobolonjava.cics.bms.BmsAid.CLEAR || aid.name().startsWith("PA")
+                || aid.name().startsWith("PF");
+        if (selected == null && any) {
+            selected = handlers.get(AID_BASE + CicsRuntimeOps.AID_ANYKEY);
+        }
+        return Optional.ofNullable(selected).filter(handler -> handler.target() != IGNORE_CONDITION);
     }
 
     /** 現在のCICS LINK levelへcondition handler段落を登録する。 */
@@ -347,7 +471,13 @@ public final class CicsExecution {
         if (target < 0) {
             throw new IllegalArgumentException("abend handler target must be non-negative");
         }
-        currentHandleLevel().abendHandler = new AbendHandler(owner, target, true);
+        currentHandleLevel().abendHandler = new AbendHandler(owner, target, null, true);
+    }
+
+    /** 現在のLINK levelへPROGRAM形式のabend exitを登録する。 */
+    synchronized void handleAbendProgram(String program) {
+        currentHandleLevel().abendHandler = new AbendHandler(null, -1,
+                Objects.requireNonNull(program, "program"), true);
     }
 
     /** 現在のLINK levelで直前に登録したabend exitを無効化する。 */
@@ -378,12 +508,12 @@ public final class CicsExecution {
     /**
      * 現levelから上位levelへ最初の有効なabend exitを探し、再入防止のため選択時に無効化する。
      */
-    public synchronized Optional<ConditionHandler> takeAbendHandler() {
+    synchronized Optional<AbendExit> takeAbendHandler() {
         for (HandleLevel level : handleLevels) {
             AbendHandler handler = level.abendHandler;
             if (handler != null && handler.active()) {
                 level.abendHandler = handler.deactivate();
-                return Optional.of(new ConditionHandler(handler.owner(), handler.target()));
+                return Optional.of(new AbendExit(handler.owner(), handler.target(), handler.program(), level));
             }
         }
         return Optional.empty();

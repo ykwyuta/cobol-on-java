@@ -15,8 +15,12 @@ import java.util.List;
  * その 01 レベルの名前であり、欄は {@code COLUMN} の位置に置いた基本項目である。
  * こうすると、値を入れるのは普通の {@code MOVE} で済み、編集も詰め方も
  * すでに確かめてある道を通る。
+ *
+ * @param control   制御の見出しと脚注が受け持つ切れ目の番号。ほかの集団では負
+ * @param nextGroup {@code NEXT GROUP} 句。無ければ {@code null}
  */
-public record ReportGroup(String name, Type type, List<ReportLine> lines, Origin origin) {
+public record ReportGroup(String name, Type type, int control, Placement nextGroup,
+                          List<ReportLine> lines, Origin origin) {
 
     public ReportGroup {
         lines = List.copyOf(lines);
@@ -28,16 +32,20 @@ public record ReportGroup(String name, Type type, List<ReportLine> lines, Origin
         REPORT_HEADING,
         /** 各頁の先頭に。 */
         PAGE_HEADING,
+        /** 制御項目が変わったあと、本文の前に。 */
+        CONTROL_HEADING,
         /** {@code GENERATE} が置く本文。 */
         DETAIL,
+        /** 制御項目が変わったとき、前の値のまとまりの終わりに。小計を置く。 */
+        CONTROL_FOOTING,
         /** 各頁の末尾に。 */
         PAGE_FOOTING,
         /** 報告書の末尾に 1 度だけ。 */
         REPORT_FOOTING;
 
-        /** 本文の集団か。本文だけが {@code FIRST DETAIL} と {@code LAST DETAIL} に従う。 */
+        /** 本文の集団か。本文と制御の見出し・脚注だけが {@code FIRST DETAIL} と {@code LAST DETAIL} に従う。 */
         public boolean isBody() {
-            return this == DETAIL;
+            return this == DETAIL || this == CONTROL_HEADING || this == CONTROL_FOOTING;
         }
     }
 
@@ -69,7 +77,9 @@ public record ReportGroup(String name, Type type, List<ReportLine> lines, Origin
             /** {@code LINE PLUS 1} — いま居るところから 1 行下。 */
             RELATIVE,
             /** {@code LINE NEXT PAGE} — 次の頁の先頭。 */
-            NEXT_PAGE
+            NEXT_PAGE,
+            /** {@code LINE 5 NEXT PAGE} — 次の頁の 5 行目。 */
+            ABSOLUTE_NEXT_PAGE
         }
     }
 
@@ -83,8 +93,11 @@ public record ReportGroup(String name, Type type, List<ReportLine> lines, Origin
      * @param slotName 行のレコードの中の項目名
      * @param source   {@code SOURCE} に書かれた一意名。定数の欄では {@code null}
      * @param value    {@code VALUE} に書かれた定数。{@code SOURCE} の欄では {@code null}
+     * @param counter  {@code SUM} の数え札。ほかの欄では {@code null}
+     * @param indicate {@code GROUP INDICATE}。切れ目と改頁のあとの最初の本文にだけ出す
      */
     public record ReportField(String slotName, CobolParser.IdentifierContext source,
-                              LiteralValue value, Origin origin) {
+                              LiteralValue value, DataItem counter, boolean indicate,
+                              Origin origin) {
     }
 }

@@ -2,7 +2,6 @@ package dev.cobolonjava.job.utility;
 
 import dev.cobolonjava.job.jcl.JclOperands;
 import dev.cobolonjava.runtime.codepage.CodePage;
-import dev.cobolonjava.runtime.decimal.Decimal;
 import dev.cobolonjava.runtime.file.DataSetAttributes;
 import dev.cobolonjava.runtime.file.RecordFormat;
 import dev.cobolonjava.runtime.program.ProgramContext;
@@ -342,14 +341,29 @@ public final class Iebgener extends UtilityProgram {
         boolean unpacking = field.conversion().equals("PZ");
         SortField source = SortField.at(field.from(), field.length(),
                 unpacking ? SortField.Format.PD : SortField.Format.ZD);
-        if (!source.valid(record, codePage)) {
+        if (!source.valid(record, true, codePage)) {
             throw new Refused("IEB000I FIELD AT " + (field.from() + 1)
                     + " IS NOT A DECIMAL VALUE");
         }
-        Decimal value = source.number(record, codePage);
-        int width = unpacking ? 2 * field.length() - 1 : field.length() / 2 + 1;
-        return SortField.at(0, width, unpacking ? SortField.Format.ZD : SortField.Format.PD)
-                .encode(value);
+        byte[] bytes = source.slice(record, codePage);
+        if (unpacking) {
+            byte[] out = new byte[2 * bytes.length - 1];
+            for (int i = 0; i < out.length; i++) {
+                out[i] = (byte) (0xF0 | (i % 2 == 0 ? (bytes[i / 2] >> 4) & 0x0F : bytes[i / 2] & 0x0F));
+            }
+            // 最後の桁のゾーンはパック 10 進数の符号である
+            int sign = bytes[bytes.length - 1] & 0x0F;
+            out[out.length - 1] = (byte) (sign << 4 | (out[out.length - 1] & 0x0F));
+            return out;
+        }
+        byte[] out = new byte[bytes.length / 2 + 1];
+        int nibble = 2 * out.length - 1;
+        out[out.length - 1] = (byte) ((bytes[bytes.length - 1] >> 4) & 0x0F);
+        for (int i = bytes.length - 1; i >= 0; i--) {
+            nibble--;
+            out[nibble / 2] |= (byte) (nibble % 2 == 0 ? (bytes[i] & 0x0F) << 4 : bytes[i] & 0x0F);
+        }
+        return out;
     }
 
     // ---- 細かな道具 ----

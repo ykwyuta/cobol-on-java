@@ -53,4 +53,27 @@ public final class JavaCallContext {
     public void call(String name, DataView... arguments) {
         Ops.call(context, ProgramId.of(name).value(), loader, arguments);
     }
+
+    /** 実行単位を見分ける印。実行単位が終われば捨てられる。同一性だけを比べること。 */
+    public dev.cobolonjava.runtime.storage.Storage runUnit() {
+        return context.registers();
+    }
+
+    /** このサービスを呼んだプログラムの呼出し。いちばん新しいものが先頭である。同一性だけを比べること。 */
+    public java.util.List<Object> callers() {
+        java.util.List<Object> tokens = context.invocationTokens();
+        return tokens.subList(Math.min(1, tokens.size()), tokens.size());
+    }
+
+    /** {@code SET ... TO ENTRY} で振った番号が、いま呼べる入口を指すか。 */
+    public boolean isEntry(int number) {
+        String name = dev.cobolonjava.runtime.program.AddressSpace.of(context).entryNamed(number);
+        return name != null && context.isProgramResolvable(name, loader);
+    }
+
+    /** 番号が指す入口を呼ぶ。 */
+    public void callEntry(int number, DataView... arguments) {
+        Ops.callEntry(context, java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(number).array(),
+                loader, arguments);
+    }
 }

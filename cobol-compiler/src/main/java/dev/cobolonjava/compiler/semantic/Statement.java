@@ -19,6 +19,19 @@ public sealed interface Statement {
     record SetLength(DataReference item, Operand value, Origin origin) implements Statement {
     }
 
+    /**
+     * optionの名前と値の並びで実行時へ渡すEXEC CICS command (暫定判断 P-201)。
+     *
+     * @param receivers 命令が書き込むデータ域
+     */
+    record CicsExtended(String command, List<CicsExtendedOption> options, List<DataReference> receivers,
+                        boolean suppressDefaultHandling, Origin origin) implements Statement {
+    }
+
+    /** 値は定数かデータ域のどちらか。どちらも無ければ値を持たないoption。 */
+    record CicsExtendedOption(String name, String literal, DataReference data) {
+    }
+
     /** 専用translatorが解析した最小EXEC CICS command。 */
     record Cics(
             CicsOperation operation,
@@ -49,6 +62,11 @@ public sealed interface Statement {
     record SetPointer(List<DataReference> pointers, DataReference addressOf, Origin origin) implements Statement {
     }
 
+    /** {@code SET POINTER 項目 UP BY / DOWN BY 整数}。番地をバイト数だけ動かす。 */
+    record StepPointer(List<DataReference> pointers, Operand amount, boolean down, Origin origin)
+            implements Statement {
+    }
+
     record Allocate(DataItem record, Expression characters, boolean initialized,
                     DataReference returning, Origin origin) implements Statement {
     }
@@ -67,14 +85,19 @@ public sealed interface Statement {
      * @param flags  {@code CicsRuntimeOps.SEND_*} の bit
      * @param cursor 画面位置、{@code CURSOR_NONE}、または {@code CURSOR_SYMBOLIC}
      * @param from   SEND MAP の記号マップ、SEND TEXT の文字。書かなければ null
+     * @param mapData    MAP がデータ名ならその域。map は null
+     * @param cursorData CURSOR がデータ名ならその域。SEND TEXT では cursor とともに LENGTH を表す
      */
     record CicsSend(
             CicsSendKind kind,
             String map,
             String mapset,
+            DataReference mapData,
+            DataReference mapsetData,
             DataReference from,
             int flags,
             int cursor,
+            DataReference cursorData,
             boolean suppressDefaultHandling,
             Origin origin) implements Statement {
     }
@@ -96,7 +119,25 @@ public sealed interface Statement {
             List<SqlHost> inputs,
             List<SqlHost> outputs,
             DataReference sqlca,
+            SqlHandlers handlers,
             Origin origin) implements Statement {
+    }
+
+    /** この文に効いている {@code WHENEVER} の行き先。書いてなければ null。 */
+    record SqlHandlers(String notFound, String error, String warning) {
+        static final SqlHandlers NONE = new SqlHandlers(null, null, null);
+
+        SqlHandlers with(String condition, String target) {
+            return switch (condition) {
+                case "NOT FOUND" -> new SqlHandlers(target, error, warning);
+                case "SQLERROR" -> new SqlHandlers(notFound, target, warning);
+                default -> new SqlHandlers(notFound, error, target);
+            };
+        }
+
+        public boolean isEmpty() {
+            return notFound == null && error == null && warning == null;
+        }
     }
 
     enum SqlKind {
@@ -290,6 +331,8 @@ public sealed interface Statement {
     record CicsReceiveMap(
             String map,
             String mapset,
+            DataReference mapData,
+            DataReference mapsetData,
             DataReference into,
             /* ASIS: 端末が UCTRAN でも入力を大文字にしない */
             boolean asis,
@@ -379,6 +422,8 @@ public sealed interface Statement {
     }
 
     enum CicsConditionAction {
+        /** HANDLE AID。responseCode は AID、target が null なら、その key では移らない。 */
+        AID,
         /** target段落へ移る。targetがnullならCICS既定処置へ戻す。 */
         HANDLE,
         /** conditionを無視して次の文へ進む。 */
@@ -773,6 +818,21 @@ public sealed interface Statement {
 
         public DebugEntry {
             body = List.copyOf(body);
+        }
+    }
+
+    /**
+     * 何度も現れる長い並び。別のメソッドに 1 度だけ出し、使う場所からは呼ぶ。
+     *
+     * <p>報告書の {@code GENERATE} は 1 文が数 KB の命令になる。その場に広げると、段落 1 つに並べた
+     * だけで JVM のメソッドの上限 (64 KB) を越える。中に {@code GO TO} を書いてはならない。
+     *
+     * @param key 同じ並びを見分ける名前。同じ名前なら同じ中身である
+     */
+    record Shared(String key, List<Statement> statements, Origin origin) implements Statement {
+
+        public Shared {
+            statements = List.copyOf(statements);
         }
     }
 

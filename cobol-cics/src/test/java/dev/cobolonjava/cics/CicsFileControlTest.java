@@ -66,6 +66,58 @@ class CicsFileControlTest {
                 new CicsFileDefinition("CUSTFILE", directory.resolve("cust.ksds"), 0, 4, 10, CP)));
     }
 
+    @Test
+    @DisplayName("代替索引の経路は代替鍵で読み、続きのある record で DUPKEY になり、READPREV でも書いた順に返す (P-203)")
+    void readsThroughAnAlternateIndexPath() {
+        dev.cobolonjava.runtime.file.DataSetAttributes layout = new dev.cobolonjava.runtime.file.DataSetAttributes(
+                dev.cobolonjava.runtime.file.RecordFormat.FIXED, 4, CP);
+        layout.withCluster("KSDS,1,0,C.AIX").write(directory.resolve("C.KSDS"));
+        layout.withCluster("AIX,2,1,N,C.KSDS").write(directory.resolve("C.AIX"));
+        layout.withCluster("PATH,C.AIX").write(directory.resolve("C.PATH"));
+        CicsFilePort files = CicsFilePort.dataSets(List.of(
+                new CicsFileDefinition("BASE", directory.resolve("C.KSDS"), 0, 1, 4, CP),
+                new CicsFileDefinition("BYNAME", directory.resolve("C.PATH"), 1, 2, 4, CP)));
+        CicsTaskId task = new CicsTaskId("t");
+        CicsFilePort.Addressing key = CicsFilePort.Addressing.KEY;
+        for (String record : List.of("1BB-", "3AA-", "2AA-", "4CC-")) {
+            assertEquals(0, files.write(task, "BASE", CP.encode(record.substring(0, 1)), key, CP.encode(record), false)
+                    .response());
+        }
+        CicsFilePort.Access plain = new CicsFilePort.Access(false, false, false);
+
+        CicsFilePort.Found found = files.read(task, "BYNAME", CP.encode("AA"), key, CicsFilePort.ABSENT, false, false,
+                false, plain, null);
+        assertEquals(List.of(15, 140, "3AA-", "AA"), List.of(found.response(), found.response2(),
+                CP.decode(found.data()), CP.decode(found.id())));
+
+        files.startBrowse(task, "BYNAME", 0, CP.encode("AA"), key, CicsFilePort.ABSENT, false, false);
+        assertEquals("3AA-/15 2AA-/0 1BB-/0 4CC-/0", browse(files, task, List.of("AA", "AA", "AA", "BB"), true));
+        assertEquals(20, files.readNext(task, "BYNAME", 0, CP.encode("CC"), key, CicsFilePort.ABSENT, false, plain,
+                null).response());
+        assertEquals("4CC-/0 1BB-/0 3AA-/15 2AA-/0", browse(files, task, List.of("CC", "CC", "BB", "AA"), false));
+        files.endBrowse(task, "BYNAME", 0);
+
+        assertEquals(15, files.read(task, "BYNAME", CP.encode("AA"), key, CicsFilePort.ABSENT, false, false, true,
+                plain, null).response());
+        assertEquals(0, files.rewrite(task, "BYNAME", CP.encode("3AA+"), CicsFilePort.ABSENT).response());
+        assertEquals("3AA+", CP.decode(files.read(task, "BASE", CP.encode("3"), key, CicsFilePort.ABSENT, false,
+                false, false, plain, null).data()));
+        assertEquals(2, files.delete(task, "BYNAME", CP.encode("A"), key, 1, true, CicsFilePort.ABSENT, false, null)
+                .count());
+        assertEquals(13, files.read(task, "BASE", CP.encode("2"), key, CicsFilePort.ABSENT, false, false, false,
+                plain, null).response());
+    }
+
+    private static String browse(CicsFilePort files, CicsTaskId task, List<String> ridflds, boolean forward) {
+        CicsFilePort.Access plain = new CicsFilePort.Access(false, false, false);
+        CicsFilePort.Addressing key = CicsFilePort.Addressing.KEY;
+        return ridflds.stream().map(CP::encode).map(id -> forward
+                ? files.readNext(task, "BYNAME", 0, id, key, CicsFilePort.ABSENT, false, plain, null)
+                : files.readPrevious(task, "BYNAME", 0, id, key, CicsFilePort.ABSENT, false, plain, null))
+                .map(each -> CP.decode(each.data()) + "/" + each.response())
+                .collect(java.util.stream.Collectors.joining(" "));
+    }
+
     private int eib(int offset) {
         return ByteBuffer.wrap(execution.eib(CP).storage().array(), offset, 4).getInt();
     }
@@ -126,7 +178,7 @@ class CicsFileControlTest {
         CicsRuntimeOps.fileCommandCondition(next, FILE_WRITE, null, CP.encode("NOFILE  "), text("K002record"), null,
                 -1, text("K002"), null, -1, null, -1, null, 0, true);
         assertEquals(CicsResponseCode.FILENOTFOUND, resp());
-        assertThrows(CicsTaskStateException.class, () -> CicsRuntimeOps.fileCommandCondition(next, FILE_WRITE,
+        assertThrows(CicsAbend.class, () -> CicsRuntimeOps.fileCommandCondition(next, FILE_WRITE,
                 "NOFILE", null, text("K002record"), null, -1, text("K002"), null, -1, null, -1, null, 0, false));
     }
 

@@ -346,6 +346,21 @@ class LibraryUtilityTest {
     }
 
     @Test
+    @DisplayName("CALL と DSN の RUN PROGRAM は翻訳したプログラムを呼ぶ (FR-137)")
+    void tsoRunsPrograms() {
+        assertEquals(0, tso("CALL 'PAY.LOAD(SAYPARM)' 'ONE'").returnCode(), output());
+        assertTrue(output().contains("ONE"), output());
+
+        assertEquals(0, tso(
+                "DSN SYSTEM(DB2P)",
+                "RUN PROGRAM(SAYPARM) PLAN(PAY) -",
+                "  PARMS('TWO')",
+                "END").returnCode(), output());
+        assertTrue(output().contains("TWO"), output());
+        assertEquals(7, tso("CALL *(SETRC) '7'").returnCode(), output());
+    }
+
+    @Test
     @DisplayName("LISTDS MEMBERS はディレクトリの並びで出す (FR-053, FR-113)")
     void listdsShowsMembersInDirectoryOrder() {
         member("A.LIB", "PAY1", "AAAAAAAAAAAAAAAAAAAA");
@@ -367,7 +382,7 @@ class LibraryUtilityTest {
     @Test
     @DisplayName("知らない TSO コマンドは復帰コード 12 (FR-137)")
     void anUnknownTsoCommandIsTwelve() {
-        JobRunner.Result result = tso("  DSN SYSTEM(DB2P)");
+        JobRunner.Result result = tso("  PROFILE NOPREFIX");
 
         assertEquals(12, result.step("STEP1").returnCode());
         assertTrue(output().contains("IKJ56500I"), output());

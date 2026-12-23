@@ -17,6 +17,10 @@ final class CicsBlockParser {
     private static final Pattern CONDITION_BLOCK = Pattern.compile(
             "(?is)^\\s*EXEC\\s+CICS\\s+(HANDLE|IGNORE)\\s+CONDITION\\b"
                     + "(.*?)END-EXEC\\s*$");
+    /** HANDLE AID のoptionの名前と、端末が送る AID。ANYKEY は 1 つの AID ではない。 */
+    private static final java.util.Map<String, dev.cobolonjava.cics.bms.BmsAid> AID_OPTIONS = aidOptions();
+    private static final Pattern HANDLE_AID_BLOCK = Pattern.compile(
+            "(?is)^\\s*EXEC\\s+CICS\\s+HANDLE\\s+AID\\b(.*?)END-EXEC\\s*$");
     private static final Pattern HANDLE_STACK_BLOCK = Pattern.compile(
             "(?is)^\\s*EXEC\\s+CICS\\s+(PUSH|POP)\\s+HANDLE\\s*END-EXEC\\s*$");
     private static final Pattern HANDLE_ABEND_BLOCK = Pattern.compile(
@@ -231,6 +235,13 @@ final class CicsBlockParser {
                     false, false, false, false, false, null, List.of(), null, action, target, null, null,
                     null, null, null, null, null);
         }
+        Matcher aid = HANDLE_AID_BLOCK.matcher(source);
+        if (aid.matches()) {
+            List<ConditionSpec> keys = parseConditions(Statement.CicsConditionAction.AID, aid.group(1));
+            return new Parsed(null, null, null, -1, null, null,
+                    false, false, false, false, false, Statement.CicsConditionAction.AID, keys, null, null, null,
+                    null, null, null, null, null, null, null);
+        }
         Matcher condition = CONDITION_BLOCK.matcher(source);
         if (condition.matches()) {
             Statement.CicsConditionAction action = Statement.CicsConditionAction.valueOf(
@@ -391,15 +402,16 @@ final class CicsBlockParser {
         java.util.Set<String> allowed;
         if (options.containsKey("MAP")) {
             kind = Statement.CicsSendKind.MAP;
-            allowed = Set.of("MAP", "MAPSET", "FROM", "ERASE", "DATAONLY", "MAPONLY", "CURSOR",
-                    "FREEKB", "ALARM", "FRSET", "RESP", "RESP2", "NOHANDLE");
+            allowed = Set.of("MAP", "MAPSET", "FROM", "ERASE", "ERASEAUP", "DEFAULT", "DATAONLY", "MAPONLY",
+                    "CURSOR", "FREEKB", "ALARM", "FRSET", "TERMINAL", "WAIT", "LAST", "RESP", "RESP2", "NOHANDLE");
         } else if (options.containsKey("TEXT")) {
             kind = Statement.CicsSendKind.TEXT;
-            allowed = Set.of("TEXT", "FROM", "ERASE", "FREEKB", "ALARM", "RESP", "RESP2", "NOHANDLE");
+            allowed = Set.of("TEXT", "FROM", "LENGTH", "ERASE", "DEFAULT", "FREEKB", "ALARM", "TERMINAL", "WAIT",
+                    "LAST", "RESP", "RESP2", "NOHANDLE");
         } else if (options.containsKey("CONTROL")) {
             kind = Statement.CicsSendKind.CONTROL;
-            allowed = Set.of("CONTROL", "ERASE", "FREEKB", "ALARM", "FRSET", "CURSOR",
-                    "RESP", "RESP2", "NOHANDLE");
+            allowed = Set.of("CONTROL", "ERASE", "ERASEAUP", "DEFAULT", "FREEKB", "ALARM", "FRSET", "CURSOR",
+                    "TERMINAL", "WAIT", "LAST", "RESP", "RESP2", "NOHANDLE");
         } else {
             throw new IllegalArgumentException("unsupported or malformed EXEC CICS block");
         }
@@ -419,7 +431,18 @@ final class CicsBlockParser {
             }
             return true;
         };
+        // 出力先が端末 1 台で、送った画面はすぐ見えるので、TERMINAL、WAIT、LAST は何も変えない
+        for (String name : List.of("TERMINAL", "WAIT", "LAST")) {
+            flag.test(name);
+        }
+        if (flag.test("DEFAULT") && !options.containsKey("ERASE")) {
+            throw new IllegalArgumentException("DEFAULT requires ERASE");
+        }
+        if (options.containsKey("ERASE") && options.containsKey("ERASEAUP")) {
+            throw new IllegalArgumentException("ERASE and ERASEAUP are mutually exclusive");
+        }
         int flags = (flag.test("ERASE") ? dev.cobolonjava.cics.CicsRuntimeOps.SEND_ERASE : 0)
+                | (flag.test("ERASEAUP") ? dev.cobolonjava.cics.CicsRuntimeOps.SEND_ERASEAUP : 0)
                 | (flag.test("MAPONLY") ? dev.cobolonjava.cics.CicsRuntimeOps.SEND_MAPONLY : 0)
                 | (flag.test("DATAONLY") ? dev.cobolonjava.cics.CicsRuntimeOps.SEND_DATAONLY : 0)
                 | (flag.test("FREEKB") ? dev.cobolonjava.cics.CicsRuntimeOps.SEND_FREEKB : 0)
@@ -430,13 +453,15 @@ final class CicsBlockParser {
             throw new IllegalArgumentException("MAPONLY and DATAONLY are mutually exclusive");
         }
         int cursor = dev.cobolonjava.cics.CicsRuntimeOps.CURSOR_NONE;
+        String cursorData = null;
         String[] cursorValue = options.get("CURSOR");
         if (cursorValue != null) {
             if (cursorValue[1] != null) {
                 cursor = Integer.parseInt(cursorValue[1]);
-            } else if (cursorValue[0] != null || cursorValue[2] != null) {
-                // CURSOR(データ名) は翻訳時に位置が決まらないので後続増分とする
-                throw new IllegalArgumentException("CURSOR accepts only a numeric position");
+            } else if (cursorValue[2] != null) {
+                cursorData = cursorValue[2];
+            } else if (cursorValue[0] != null) {
+                throw new IllegalArgumentException("CURSOR requires a numeric position or a data name");
             } else if (kind == Statement.CicsSendKind.MAP) {
                 cursor = dev.cobolonjava.cics.CicsRuntimeOps.CURSOR_SYMBOLIC;
             } else {
@@ -445,9 +470,14 @@ final class CicsBlockParser {
         }
         String map = null;
         String mapset = null;
+        String mapData = null;
+        String mapsetData = null;
         if (kind == Statement.CicsSendKind.MAP) {
-            map = bmsName("MAP", options.get("MAP"));
-            mapset = options.containsKey("MAPSET") ? bmsName("MAPSET", options.get("MAPSET")) : map;
+            mapData = options.get("MAP")[2];
+            map = mapData == null ? bmsName("MAP", options.get("MAP")) : null;
+            String[] set = options.getOrDefault("MAPSET", options.get("MAP"));
+            mapsetData = set[2];
+            mapset = mapsetData == null ? bmsName("MAPSET", set) : null;
         } else if (kind == Statement.CicsSendKind.TEXT && !flag.test("TEXT")) {
             throw new IllegalArgumentException("TEXT does not take a value");
         } else if (kind == Statement.CicsSendKind.CONTROL && !flag.test("CONTROL")) {
@@ -463,8 +493,11 @@ final class CicsBlockParser {
         }
         boolean mapOnly = (flags & dev.cobolonjava.cics.CicsRuntimeOps.SEND_MAPONLY) != 0;
         if (kind == Statement.CicsSendKind.MAP && from == null && !mapOnly) {
-            // 省いた FROM を map 名 + "O" で補う規則は確かめていないので、書くことを求める
-            throw new IllegalArgumentException("SEND MAP requires FROM unless MAPONLY is specified");
+            if (map == null) {
+                throw new IllegalArgumentException("SEND MAP requires FROM when MAP is a data name");
+            }
+            // 省いた FROM は map 名 + "O" (SEND MAP の頁)
+            from = map + "O";
         }
         if (kind == Statement.CicsSendKind.MAP && from != null && mapOnly) {
             throw new IllegalArgumentException("SEND MAP MAPONLY does not accept FROM");
@@ -472,12 +505,23 @@ final class CicsBlockParser {
         if (kind == Statement.CicsSendKind.TEXT && from == null) {
             throw new IllegalArgumentException("SEND TEXT requires FROM");
         }
+        String[] length = options.get("LENGTH");
+        if (length != null) {
+            // SEND TEXT は CURSOR を受けないので、数の引数を LENGTH に使う
+            if (length[1] != null) {
+                cursor = Integer.parseInt(length[1]);
+            } else if (length[2] == null) {
+                throw new IllegalArgumentException("SEND TEXT LENGTH requires a number or a data name");
+            } else if (!length[2].matches("LENGTH\\s+OF\\s+" + Pattern.quote(from))) {
+                cursorData = length[2];
+            }
+        }
         String response = sendDataName(options.get("RESP"), "RESP");
         String response2 = sendDataName(options.get("RESP2"), "RESP2");
         if (response2 != null && response == null) {
             throw new IllegalArgumentException("RESP2 requires RESP");
         }
-        SendSpec spec = new SendSpec(kind, map, mapset, from, flags, cursor);
+        SendSpec spec = new SendSpec(kind, map, mapset, mapData, mapsetData, from, flags, cursor, cursorData);
         return new Parsed(null, null, null, -1, response, response2,
                 flag.test("NOHANDLE"), false, false, false, false,
                 null, List.of(), null, null, null, List.of(), null, null, null, spec, null, null);
@@ -486,8 +530,7 @@ final class CicsBlockParser {
     /**
      * RECEIVE MAP を読む (設計 79 §8.4)。
      *
-     * <p>{@code INTO} は書くことを求める。省いた INTO を map 名 + "I" で補う規則と、
-     * {@code SET} による番地渡しは確かめていない。{@code ASIS} 等は名前をつけて断る。
+     * <p>省いた {@code INTO} は map 名 + "I" である。{@code SET} による番地渡しは名前をつけて断る。
      */
     private static Parsed parseReceive(String source) {
         java.util.Map<String, String[]> options = new java.util.LinkedHashMap<>();
@@ -521,11 +564,16 @@ final class CicsBlockParser {
                 throw new IllegalArgumentException(flag + " does not take a value");
             }
         }
-        String map = bmsName("MAP", options.get("MAP"));
-        String mapset = options.containsKey("MAPSET") ? bmsName("MAPSET", options.get("MAPSET")) : map;
+        String mapData = options.get("MAP")[2];
+        String map = mapData == null ? bmsName("MAP", options.get("MAP")) : null;
+        String[] set = options.getOrDefault("MAPSET", options.get("MAP"));
+        String mapset = set[2] == null ? bmsName("MAPSET", set) : null;
         String into = sendDataName(options.get("INTO"), "INTO");
+        if (into == null && map == null) {
+            throw new IllegalArgumentException("RECEIVE MAP requires INTO when MAP is a data name");
+        }
         if (into == null) {
-            throw new IllegalArgumentException("RECEIVE MAP requires INTO");
+            into = map + "I";
         }
         String[] noHandle = options.get("NOHANDLE");
         if (noHandle != null && (noHandle[0] != null || noHandle[1] != null || noHandle[2] != null)) {
@@ -539,14 +587,14 @@ final class CicsBlockParser {
         return new Parsed(null, null, null, -1, response, response2,
                 noHandle != null, false, false, false, false,
                 null, List.of(), null, null, null, List.of(), null, null, null, null,
-                new ReceiveSpec(map, mapset, into, options.containsKey("ASIS")), null);
+                new ReceiveSpec(map, mapset, mapData, set[2], into, options.containsKey("ASIS")), null);
     }
 
     /**
      * GET / PUT CONTAINER を読む (設計 79 §9)。
      *
-     * <p>CHANNEL つきの形と、現在のchannelを使う形を受ける。DATATYPE、INTOCCSID、SET、NODATA、APPEND などは
-     * 文字の変換や記憶域の番地を伴うので、名前をつけて断る。
+     * <p>CHANNEL つきの形と、現在のchannelを使う形を受ける。DATATYPE、INTOCCSID、CHAR などは
+     * 文字の変換を伴うので、名前をつけて断る。SET、NODATA、APPEND は{@link CicsExtendedParser}が読む。
      */
     private static Parsed parseContainer(boolean put, String source) {
         java.util.Map<String, String[]> options = new java.util.LinkedHashMap<>();
@@ -1645,6 +1693,35 @@ final class CicsBlockParser {
         return List.copyOf(out);
     }
 
+    private static java.util.Map<String, dev.cobolonjava.cics.bms.BmsAid> aidOptions() {
+        java.util.Map<String, dev.cobolonjava.cics.bms.BmsAid> out = new java.util.HashMap<>(java.util.Map.of(
+                "CLEAR", dev.cobolonjava.cics.bms.BmsAid.CLEAR,
+                "CLRPARTN", dev.cobolonjava.cics.bms.BmsAid.CLEAR_PARTITION,
+                "ENTER", dev.cobolonjava.cics.bms.BmsAid.ENTER,
+                "LIGHTPEN", dev.cobolonjava.cics.bms.BmsAid.PEN,
+                "OPERID", dev.cobolonjava.cics.bms.BmsAid.OPERATOR_ID,
+                "TRIGGER", dev.cobolonjava.cics.bms.BmsAid.TRIGGER));
+        for (int i = 1; i <= 3; i++) {
+            out.put("PA" + i, dev.cobolonjava.cics.bms.BmsAid.valueOf("PA" + i));
+        }
+        for (int i = 1; i <= 24; i++) {
+            out.put("PF" + i, dev.cobolonjava.cics.bms.BmsAid.valueOf("PF" + i));
+        }
+        return java.util.Map.copyOf(out);
+    }
+
+    /** HANDLE AID のoptionの、処置を登録する番号。 */
+    static int aidKey(String name) {
+        if (name.equals("ANYKEY")) {
+            return dev.cobolonjava.cics.CicsRuntimeOps.AID_ANYKEY;
+        }
+        dev.cobolonjava.cics.bms.BmsAid aid = AID_OPTIONS.get(name);
+        if (aid == null) {
+            throw new IllegalArgumentException("unsupported HANDLE AID option: " + name);
+        }
+        return aid.value();
+    }
+
     private static List<ConditionSpec> parseConditions(
             Statement.CicsConditionAction action, String source) {
         List<ConditionSpec> conditions = new ArrayList<>();
@@ -1662,7 +1739,8 @@ final class CicsBlockParser {
             option.region(position, source.length());
             if (!option.lookingAt()) {
                 throw new IllegalArgumentException(
-                        "unsupported or malformed HANDLE/IGNORE CONDITION option: "
+                        (action == Statement.CicsConditionAction.AID ? "unsupported or malformed HANDLE AID option: "
+                                : "unsupported or malformed HANDLE/IGNORE CONDITION option: ")
                                 + source.substring(position).strip());
             }
             String name = option.group(1).toUpperCase(Locale.ROOT);
@@ -1679,13 +1757,13 @@ final class CicsBlockParser {
             conditions.add(new ConditionSpec(name, target));
             if (conditions.size() > 16) {
                 throw new IllegalArgumentException(
-                        "HANDLE/IGNORE CONDITION accepts no more than 16 conditions");
+                        "HANDLE/IGNORE accepts no more than 16 conditions");
             }
             position = option.end();
         }
         if (conditions.isEmpty()) {
             throw new IllegalArgumentException(
-                    "HANDLE/IGNORE CONDITION requires at least one condition");
+                    "HANDLE/IGNORE requires at least one condition");
         }
         return List.copyOf(conditions);
     }
@@ -1944,12 +2022,12 @@ final class CicsBlockParser {
     }
 
     /** RECEIVE MAPの、データ名を解決する前の形。 */
-    record ReceiveSpec(String map, String mapset, String into, boolean asis) {
+    record ReceiveSpec(String map, String mapset, String mapData, String mapsetData, String into, boolean asis) {
     }
 
     /** SEND命令の、データ名を解決する前の形。 */
-    record SendSpec(Statement.CicsSendKind kind, String map, String mapset, String from,
-                    int flags, int cursor) {
+    record SendSpec(Statement.CicsSendKind kind, String map, String mapset, String mapData, String mapsetData,
+                    String from, int flags, int cursor, String cursorData) {
     }
 
     /** DELAYの各値。数字だけなら整数定数、そうでなければデータ名。書かなければ null。 */

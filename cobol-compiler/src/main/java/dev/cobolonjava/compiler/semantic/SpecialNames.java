@@ -189,13 +189,13 @@ public final class SpecialNames {
 
         /** 機能名の綴りから読み取る。知らない綴りなら {@code null}。 */
         static FunctionName of(String text) {
-            return switch (text) {
+            return switch (text.toUpperCase(java.util.Locale.ROOT)) {
                 case "CONSOLE", "TERMINAL" -> CONSOLE;
                 case "SYSIN", "SYSIPT" -> SYSIN;
                 case "SYSOUT", "SYSLIST", "SYSLST", "SYSPRINT" -> SYSOUT;
                 case "SYSERR" -> SYSERR;
                 case "C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09", "C10",
-                     "C11", "C12", "CSP" -> valueOf(text);
+                     "C11", "C12", "CSP" -> valueOf(text.toUpperCase(java.util.Locale.ROOT));
                 default -> null;
             };
         }

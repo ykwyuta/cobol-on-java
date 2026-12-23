@@ -33,7 +33,8 @@
 
 - `COMMAREA(項目) LENGTH(n)` で n が項目より長ければ、項目の番地から n byte を渡す。記憶域の続きがあればその上の view、
   端を越える分は binary zero
-- `INCLUDE SQLDA` は公開文書の欄の説明から作った形 (SQLVAR 750 個固定、番地は 4 byte の POINTER) を置く
+- `INCLUDE SQLDA` は公開文書の欄の説明から作った形 (SQLVAR 750 個固定、番地は 4 byte の POINTER) を置く。`DESCRIBE` と
+  `USING DESCRIPTOR` がこれを読み書きする (P-202)
 
 ## 4. SYSID と NOSUSPEND の共通の規則 (P-150)
 

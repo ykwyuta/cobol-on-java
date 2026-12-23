@@ -62,6 +62,16 @@ class SortUtilityTest {
         }
     }
 
+    /** 前の実行が作ったものを消す。残っていれば {@code NEW} が誤りになる。 */
+    private void discard(String name) {
+        try {
+            Files.deleteIfExists(directory.resolve(name));
+            Files.deleteIfExists(directory.resolve(name + ".meta"));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     private String read(String name) {
         try {
             return CodePages.DEFAULT.decode(Files.readAllBytes(directory.resolve(name)));
@@ -254,13 +264,82 @@ class SortUtilityTest {
                 "  SORT FIELDS=(1,1,CH,A)",
                 "  SUM FIELDS=(2,3,ZD)").returnCode());
 
-        // 足した結果には符号が付く。ZD の符号は最下位桁の上位 4 ビットにあり、
-        // 正なら X'C' である。読んだときは F でも、書くときは C になる
+        // 正の合計の符号は F である。DFSORT は ZDPRINT が既定で、読める数字のまま残す
         byte[] out = bytes("OUT.DAT");
         assertEquals("A03", CodePages.DEFAULT.decode(java.util.Arrays.copyOfRange(out, 0, 3)));
-        assertEquals(0xC0, out[3] & 0xFF);
+        assertEquals(0xF0, out[3] & 0xFF);
         assertEquals("B005", CodePages.DEFAULT.decode(java.util.Arrays.copyOfRange(out, 4, 8)));
         assertEquals(8, out.length);
+    }
+
+    @Test
+    @DisplayName("SUM があふれるなら足さずに 2 本とも残す (FR-137)")
+    void sumLeavesAnOverflowingPair() {
+        write("IN.DAT", "A9A8B1B2", 2);
+
+        assertEquals(0, sort(
+                "  SORT FIELDS=(1,1,CH,A)",
+                "  SUM FIELDS=(2,1,ZD)").returnCode());
+        assertEquals("A9A8B3", read("OUT.DAT"));
+        assertTrue(output().contains("ICE152I"), output());
+    }
+
+    @Test
+    @DisplayName("SUM は読めない 10 進数で S0C7 になる (FR-137, FR-141)")
+    void sumOfInvalidDecimalsAbends() {
+        write("IN.DAT", "A A1", 2);
+
+        assertEquals(dev.cobolonjava.runtime.abend.AbendCode.S0C7, sort(
+                "  SORT FIELDS=(1,1,CH,A)",
+                "  SUM FIELDS=(2,1,ZD)").step("STEP1").abendCode());
+    }
+
+    @Test
+    @DisplayName("条件の括弧は先に見る (FR-137)")
+    void nestedConditions() {
+        write("IN.DAT", "A1A2B1B2", 2);
+
+        assertEquals(0, sort(
+                "  SORT FIELDS=COPY",
+                "  INCLUDE COND=((1,1,CH,EQ,C'A',OR,1,1,CH,EQ,C'B'),AND,",
+                "    2,1,CH,EQ,C'2')").returnCode(), output());
+        assertEquals("A2B2", read("OUT.DAT"));
+    }
+
+    @Test
+    @DisplayName("可変長は長さの 4 バイトから組み直す (FR-137)")
+    void variableRecordsKeepTheirDescriptor() {
+        write("IN.DAT", new byte[] {0, 6, 0, 0, (byte) 0xF2, (byte) 0xC1,
+                0, 5, 0, 0, (byte) 0xF1}, "recfm=V\nlrecl=84\n");
+
+        assertEquals(0, sort(
+                "  SORT FIELDS=(5,1,CH,A)",
+                "  OUTREC FIELDS=(1,4,C'<',5)").returnCode(), output());
+        assertArrayEquals(new byte[] {0, 6, 0, 0, 0x4C, (byte) 0xF1,
+                0, 7, 0, 0, 0x4C, (byte) 0xF2, (byte) 0xC1}, bytes("OUT.DAT"));
+    }
+
+    @Test
+    @DisplayName("SYMNAMES の名前を場所と定数に使える (FR-137)")
+    void symbolsStandForFieldsAndConstants() {
+        write("IN.DAT", "A010B020", 4);
+
+        assertEquals(0, run(
+                "//J        JOB  (ACCT)",
+                "//STEP1    EXEC PGM=SORT",
+                "//SORTIN   DD   DSN=IN.DAT,DISP=SHR",
+                "//SORTOUT  DD   DSN=OUT.DAT,DISP=(NEW,CATLG)",
+                "//SYSOUT   DD   SYSOUT=*",
+                "//SYMNAMES DD   *",
+                "Key,1,1,CH    the key",
+                "Amount,2,3,ZD",
+                "Wanted,C'B'",
+                "/*",
+                "//SYSIN    DD   *",
+                "  SORT FIELDS=(Key,A)",
+                "  INCLUDE COND=(Key,EQ,Wanted)",
+                "  OUTREC FIELDS=(Amount,X,Amount,M11)").returnCode(), output());
+        assertEquals("020 020", read("OUT.DAT"));
     }
 
     @Test
@@ -432,16 +511,16 @@ class SortUtilityTest {
     }
 
     @Test
-    @DisplayName("書き先を言わない OUTFIL は誤りである (FR-137)")
-    void anOutfilNeedsAName() {
-        write("IN.DAT", "A1", 2);
+    @DisplayName("書き先を言わない OUTFIL は SORTOUT へ書く (FR-137)")
+    void anOutfilWithoutANameGoesToSortout() {
+        write("IN.DAT", "A1B2", 2);
 
         JobRunner.Result result = sort(
                 "  SORT FIELDS=COPY",
                 "  OUTFIL INCLUDE=(1,1,CH,EQ,C'A')");
 
-        assertEquals(16, result.returnCode());
-        assertTrue(output().contains("OUTFIL NEEDS FNAMES OR FILES"), output());
+        assertEquals(0, result.returnCode());
+        assertEquals("A1", read("OUT.DAT"));
     }
 
     // ---- OUTFIL の副オペランド (暫定判断 P-047 の解消) ----
@@ -570,7 +649,7 @@ class SortUtilityTest {
 
         assertEquals(0, result.returnCode(), output());
         assertEquals("A1B2", read("OUT.DAT"));
-        assertTrue(read("RPT.DAT").startsWith("H"), read("RPT.DAT"));
+        assertTrue(read("RPT.DAT").startsWith("1H"), read("RPT.DAT"));
     }
 
     @Test
@@ -583,7 +662,18 @@ class SortUtilityTest {
                 "  OUTFIL FNAMES=SORTOUT,HEADER1=(C'REPORT')");
 
         assertEquals(0, result.returnCode());
-        assertEquals("REPORTA1    B2    ", read("OUT.DAT"));
+        assertEquals("1REPORT A1     B2    ", read("OUT.DAT"));
+    }
+
+    @Test
+    @DisplayName("REMOVECC は制御文字を外し、n/ は行を改める (FR-137)")
+    void removeccDropsTheCarriageControl() {
+        write("IN.DAT", "A1B2", 2);
+
+        assertEquals(0, sort(
+                "  SORT FIELDS=COPY",
+                "  OUTFIL REMOVECC,HEADER1=('RPT',/,1,2)").returnCode());
+        assertEquals("RPTA1 A1 B2 ", read("OUT.DAT"));
     }
 
     @Test
@@ -596,7 +686,7 @@ class SortUtilityTest {
                 "  OUTFIL FNAMES=SORTOUT,TRAILER1=(C'TOTAL ',COUNT)");
 
         assertEquals(0, result.returnCode());
-        assertEquals("A1     B2     TOTAL 2", read("OUT.DAT"));
+        assertEquals(" A1             B2            1TOTAL        2", read("OUT.DAT"));
     }
 
     @Test
@@ -609,7 +699,7 @@ class SortUtilityTest {
                 "  OUTFIL FNAMES=SORTOUT,HEADER1=('PROBE',3'*')");
 
         assertEquals(0, result.returnCode());
-        assertEquals("PROBE***A1      ", read("OUT.DAT"));
+        assertEquals("1PROBE*** A1      ", read("OUT.DAT"));
     }
 
     @Test
@@ -624,26 +714,48 @@ class SortUtilityTest {
 
         assertEquals(0, result.returnCode(), output());
         // DFSORT の手引きの例: COUNT=(M11,LENGTH=4) は 0003
-        assertEquals("A1      B2      C3      0003   3", read("OUT.DAT"));
+        assertEquals(" A1       B2       C3      10003   3", read("OUT.DAT"));
     }
 
     @Test
-    @DisplayName("符号を持つ型と、LENGTH の無い型は断る")
-    void refusesMasksItCannotReproduce() {
-        write("IN.DAT", "A1", 2);
+    @DisplayName("M0〜M26 の型を手引きのとおりに出す")
+    void editMasksOfTheGuide() {
+        assertEquals("  12.34-", masked("M2,LENGTH=8"));
+        assertEquals("  12.34CR", masked("M3,LENGTH=9"));
+        assertEquals("  -12.34", masked("M4,LENGTH=8"));
+        assertEquals(" (12.34)", masked("M5,LENGTH=8"));
+        assertEquals(" -1,234", masked("M12"));
+        assertEquals("-01234", masked("M26"));
+        assertEquals("    123 (4)", masked("EDIT=(SIIIIIT (T)),SIGNS=(,,,)"));
+        assertEquals("-01234", masked("EDIT=(STTTTT),SIGNS=(,-)"));
+        // 直し方を書かなければ M0 である
+        assertEquals(" 1234-", masked("M0"));
+    }
 
-        assertEquals(16, sort("  SORT FIELDS=COPY",
-                "  OUTFIL FNAMES=SORTOUT,TRAILER1=(COUNT=(M4,LENGTH=6))").returnCode());
-        assertTrue(output().contains("NUMBER FORMAT IS NOT SUPPORTED YET"), output());
+    /** {@code -01234} を直した結果。 */
+    private String masked(String how) {
+        write("IN.DAT", new byte[] {0x01, 0x23, 0x4D}, "recfm=F\nlrecl=3\n");
+        discard("OUT.DAT");
+        assertEquals(0, run(
+                "//J        JOB  (ACCT)",
+                "//STEP1    EXEC PGM=SORT",
+                "//SORTIN   DD   DSN=IN.DAT,DISP=SHR",
+                "//SORTOUT  DD   DSN=OUT.DAT,DISP=(NEW,CATLG)",
+                "//SYSOUT   DD   SYSOUT=*",
+                "//SYSIN    DD   *",
+                "  SORT FIELDS=COPY",
+                "  OUTREC FIELDS=(1,3,PD," + how + ")").returnCode(), output());
+        return read("OUT.DAT");
     }
 
     @Test
-    @DisplayName("型に LENGTH を書かなければ断る (出す幅を確かめていない)")
-    void refusesAMaskWithoutLength() {
+    @DisplayName("COUNT= の型に LENGTH が無ければ 15 桁で出る")
+    void aCountMaskTakesFifteenDigits() {
         write("IN.DAT", "A1", 2);
 
-        assertEquals(16, sort("  SORT FIELDS=COPY",
-                "  OUTFIL FNAMES=SORTOUT,TRAILER1=(COUNT=(M11))").returnCode());
+        assertEquals(0, sort("  SORT FIELDS=COPY",
+                "  OUTFIL REMOVECC,TRAILER1=(COUNT=(M11))").returnCode());
+        assertEquals("A1             000000000000001", read("OUT.DAT"));
     }
 
     @Test
@@ -656,7 +768,9 @@ class SortUtilityTest {
                 "  OUTFIL FNAMES=SORTOUT,TRAILER1=(C'SUM ',TOTAL=(4,3,ZD))");
 
         assertEquals(0, result.returnCode());
-        assertEquals("AAA010BBB020SUM 30", read("OUT.DAT"));
+        assertEquals(" AAA010              "
+                + " BBB020              "
+                + "1SUM              30 ", read("OUT.DAT"));
     }
 
     @Test
@@ -670,7 +784,7 @@ class SortUtilityTest {
                 "        AVG=(4,3,ZD))");
 
         assertEquals(0, result.returnCode());
-        assertTrue(read("OUT.DAT").endsWith("103020"), read("OUT.DAT"));
+        assertTrue(read("OUT.DAT").endsWith("1 10  30  20 "), read("OUT.DAT"));
     }
 
     @Test
@@ -680,10 +794,10 @@ class SortUtilityTest {
 
         JobRunner.Result result = sort(
                 "  SORT FIELDS=COPY",
-                "  OUTFIL FNAMES=SORTOUT,LINES=2,TRAILER2=(C'PAGE ',&PAGE)");
+                "  OUTFIL FNAMES=SORTOUT,LINES=3,TRAILER2=(C'PAGE ',&PAGE)");
 
         assertEquals(0, result.returnCode());
-        assertEquals("A1    B2    PAGE 1C3    PAGE 2", read("OUT.DAT"));
+        assertEquals(" A1          B2          PAGE      1 C3          PAGE      2", read("OUT.DAT"));
     }
 
     @Test
@@ -693,12 +807,17 @@ class SortUtilityTest {
 
         JobRunner.Result result = sort(
                 "  SORT FIELDS=COPY",
-                "  OUTFIL FNAMES=SORTOUT,LINES=2,TRAILER2=(TOTAL=(4,3,ZD)),",
+                "  OUTFIL FNAMES=SORTOUT,LINES=3,TRAILER2=(TOTAL=(4,3,ZD)),",
                 "        TRAILER1=(TOTAL=(4,3,ZD))");
 
         assertEquals(0, result.returnCode());
         // 頁ごとに 30 と 30、全体で 60
-        assertEquals("AAA010BBB02030    CCC03030    60    ", read("OUT.DAT"));
+        assertEquals(" AAA010          "
+                + " BBB020          "
+                + "              30 "
+                + " CCC030          "
+                + "              30 "
+                + "1             60 ", read("OUT.DAT"));
     }
 
     @Test
@@ -708,10 +827,10 @@ class SortUtilityTest {
 
         JobRunner.Result result = sort(
                 "  SORT FIELDS=COPY",
-                "  OUTFIL FNAMES=SORTOUT,LINES=2,HEADER2=(C'P',&PAGE)");
+                "  OUTFIL FNAMES=SORTOUT,LINES=3,HEADER2=(C'P',&PAGE)");
 
         assertEquals(0, result.returnCode());
-        assertEquals("P1A1B2P2C3", read("OUT.DAT"));
+        assertEquals("1P     1 A1      B2     1P     2 C3     ", read("OUT.DAT"));
     }
 
     @Test
@@ -724,7 +843,7 @@ class SortUtilityTest {
                 "  OUTFIL FNAMES=SORTOUT,TRAILER1=(1:C'X',5:COUNT)");
 
         assertEquals(0, result.returnCode());
-        assertEquals("A1   X   1", read("OUT.DAT"));
+        assertEquals(" A1          1X          1", read("OUT.DAT"));
     }
 
     @Test
@@ -958,9 +1077,9 @@ class SortUtilityTest {
                 "  OUTREC FIELDS=(1,3,ZD,TO=ZD,LENGTH=5)");
 
         assertEquals(0, result.returnCode());
-        // 頭は 0 で埋まり、最後の桁の上位 4 ビットが符号になる
+        // 頭は 0 で埋まり、正なら最後の桁の上位 4 ビットは F である
         assertArrayEquals(new byte[] {(byte) 0xF0, (byte) 0xF0, (byte) 0xF1, (byte) 0xF2,
-                (byte) 0xC3}, bytes("OUT.DAT"));
+                (byte) 0xF3}, bytes("OUT.DAT"));
     }
 
     @Test
@@ -996,7 +1115,7 @@ class SortUtilityTest {
 
         JobRunner.Result result = sort(
                 "  SORT FIELDS=COPY",
-                "  OUTREC FIELDS=(1,2,PD,EDIT=(STTT))");
+                "  OUTREC FIELDS=(1,2,PD,EDIT=(STTT),SIGNS=(,-))");
 
         assertEquals(0, result.returnCode());
         assertEquals("-123", read("OUT.DAT"));
@@ -1012,7 +1131,7 @@ class SortUtilityTest {
                 "  OUTFIL FNAMES=SORTOUT,TRAILER1=(C'SUM ',TOTAL=(4,3,ZD,EDIT=(IIIT)))");
 
         assertEquals(0, result.returnCode());
-        assertEquals("AAA010  BBB020  SUM   30", read("OUT.DAT"));
+        assertEquals(" AAA010   BBB020  1SUM   30", read("OUT.DAT"));
     }
 
     @Test

@@ -177,7 +177,8 @@ public final class JclExpander {
         for (String operand : JclOperands.split(card.operands())) {
             String key = JclOperands.key(operand).toUpperCase(Locale.ROOT);
             if (key.equals("PGM") || key.equals("PROC") || key.equals("COND")
-                    || key.equals("PARM") || operand.trim().equals(JclOperands.key(operand))) {
+                    || key.equals("PARM") || key.startsWith("PARM.") || key.startsWith("COND.")
+                    || operand.trim().equals(JclOperands.key(operand))) {
                 continue;
             }
             bound.put(key, JclOperands.unquote(JclOperands.value(operand)));
@@ -206,6 +207,14 @@ public final class JclExpander {
         }
         String outerCond = operandOf(card, "COND");
         for (List<JclCard> step : steps) {
+            String inner = innerName(step.get(0), outer);
+            // PARM= は最初のステップに効き、PARM.ステップ= と COND.ステップ= は名指したステップに効く
+            String parm = operandOf(card, "PARM." + inner);
+            if (parm == null && step == steps.get(0)) {
+                parm = operandOf(card, "PARM");
+            }
+            String cond = operandOf(card, "COND." + inner);
+            step.set(0, replaced(replaced(step.get(0), "PARM", parm), "COND", cond));
             emitStep(step, outer, bound, overrides, renamed, outerCond, out, depth);
         }
     }
@@ -232,10 +241,42 @@ public final class JclExpander {
         // 手続きの中身は、束ねたシンボリックパラメタで展開する
         List<JclCard> emitted = expand(step.subList(1, step.size()), bound, depth + 1);
         applyOverrides(inner, overrides, emitted);
+        emitted.replaceAll(card -> card.withOperands(referring(card.operands(), "DSN", renamed)));
 
         JclCard header = substitute(exec, bound).withName(renamed.get(inner));
+        header = header.withOperands(referring(header.operands(), "PGM", renamed));
         out.add(withCondition(header, renamed, outerCond));
         out.addAll(emitted);
+    }
+
+    /** 手続きの中のステップを指す {@code *.ステップ.DD} を、付け替えたあとの名前にする。 */
+    private static String referring(String operands, String key, Map<String, String> renamed) {
+        if (!operands.contains("=*.")) {
+            return operands;
+        }
+        List<String> out = new ArrayList<>(JclOperands.split(operands));
+        out.replaceAll(operand -> {
+            String name = JclOperands.key(operand).toUpperCase(Locale.ROOT);
+            String value = JclOperands.value(operand);
+            if (!(name.equals(key) || key.equals("DSN") && name.equals("DSNAME")) || !value.startsWith("*.")) {
+                return operand;
+            }
+            String[] parts = value.substring(2).split("\\.", 2);
+            String step = parts.length < 2 ? null : renamed.get(parts[0].toUpperCase(Locale.ROOT));
+            return step == null ? operand : name + "=*." + step + "." + parts[1];
+        });
+        return String.join(",", out);
+    }
+
+    /** オペランドを差し替える。無ければ足す。{@code value} が {@code null} なら変えない。 */
+    private static JclCard replaced(JclCard card, String key, String value) {
+        if (value == null) {
+            return card;
+        }
+        List<String> operands = new ArrayList<>(JclOperands.split(card.operands()));
+        operands.removeIf(operand -> JclOperands.key(operand).equalsIgnoreCase(key));
+        operands.add(key + "=" + value);
+        return card.withOperands(String.join(",", operands));
     }
 
     private static String innerName(JclCard exec, String outer) {
